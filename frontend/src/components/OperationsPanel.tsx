@@ -16,6 +16,8 @@ function text(language: Language, fr: string, en: string): string {
   return language === 'fr' ? fr : en;
 }
 
+const RAW_PAGE_SIZE = 100;
+
 export default function OperationsPanel({ session, online, language, protocolId }: Props) {
   const user = session.requireUser();
   const initialSite = user.roles.find((role) => role.site_id)?.site_id ?? '';
@@ -38,6 +40,9 @@ export default function OperationsPanel({ session, online, language, protocolId 
   const [rawResultId, setRawResultId] = useState('');
   const [rawItems, setRawItems] = useState<RawDataSet[]>([]);
   const [records, setRecords] = useState<JsonValue[]>([]);
+  const [recordItem, setRecordItem] = useState<RawDataSet | null>(null);
+  const [recordOffset, setRecordOffset] = useState(0);
+  const [recordTotal, setRecordTotal] = useState(0);
   const [backups, setBackups] = useState<BackupRecord[]>([]);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restoreHash, setRestoreHash] = useState('');
@@ -81,6 +86,8 @@ export default function OperationsPanel({ session, online, language, protocolId 
   async function loadRaw(): Promise<void> {
     if (!protocolId) {
       setRawItems([]);
+      setRecordItem(null);
+      setRecords([]);
       return;
     }
     const items = await session.authorized((token) => apiRequest<RawDataSet[]>(
@@ -89,6 +96,8 @@ export default function OperationsPanel({ session, online, language, protocolId 
       token,
     ));
     setRawItems(items);
+    setRecordItem(null);
+    setRecords([]);
   }
 
   useEffect(() => {
@@ -97,7 +106,11 @@ export default function OperationsPanel({ session, online, language, protocolId 
 
   useEffect(() => {
     if (online) void run(loadRaw);
-    else setRawItems([]);
+    else {
+      setRawItems([]);
+      setRecordItem(null);
+      setRecords([]);
+    }
   }, [online, protocolId]);
 
   async function download(path: string, filename: string): Promise<void> {
@@ -156,13 +169,19 @@ export default function OperationsPanel({ session, online, language, protocolId 
     });
   }
 
-  async function showRecords(item: RawDataSet): Promise<void> {
+  async function showRecords(item: RawDataSet, offset: number): Promise<void> {
     await run(async () => {
-      const result = await session.authorized((token) => apiRequest<{ records: JsonValue[] }>(
+      const result = await session.authorized((token) => apiRequest<{
+        records: JsonValue[];
+        total: number;
+      }>(
         session.baseUrl,
-        `/api/raw-data/${item.id}/records?offset=0&limit=100`,
+        `/api/raw-data/${item.id}/records?offset=${offset}&limit=${RAW_PAGE_SIZE}`,
         token,
       ));
+      setRecordItem(item);
+      setRecordOffset(offset);
+      setRecordTotal(result.total);
       setRecords(result.records);
     });
   }
@@ -195,6 +214,8 @@ export default function OperationsPanel({ session, online, language, protocolId 
 
   const exportSite = siteId ? `site_id=${encodeURIComponent(siteId)}&` : '';
   const canRestore = hasPermission(user, 'backup.restore');
+  const recordStart = records.length > 0 ? recordOffset + 1 : 0;
+  const recordEnd = recordOffset + records.length;
 
   return <section>
     <div className="section-heading"><div><h1>{text(language, 'Opérations réglementées', 'Regulated operations')}</h1><p className="muted">{text(language, 'Fonctions en ligne, avec autorisation vérifiée par le serveur', 'Online functions, with server-side authorization')}</p></div><button className="secondary" disabled={!online || busy} onClick={() => void run(loadCommon)}>{text(language, 'Actualiser', 'Refresh')}</button></div>
@@ -213,8 +234,8 @@ export default function OperationsPanel({ session, online, language, protocolId 
     <form className="panel" onSubmit={(event) => void submitImport(event)}><h2>{text(language, 'Import et migration', 'Import and migration')}</h2><div className="form-grid"><label>{text(language, 'Fichier', 'File')}<input type="file" required accept=".csv,.xlsx,.xlsm,.docx,.pdf,.txt,.json,.xml" onChange={(event) => setImportFile(event.target.files?.[0] ?? null)} /></label><label>Type<select value={importKind} onChange={(event) => setImportKind(event.target.value)}><option value="assets">Assets</option><option value="documents">Documents</option></select></label><label>Mapping JSON<textarea value={mapping} onChange={(event) => setMapping(event.target.value)} /></label><label className="check"><input type="checkbox" checked={importDryRun} onChange={(event) => setImportDryRun(event.target.checked)} />{text(language, 'Simulation sans écriture', 'Dry run without writes')}</label><label className="check"><input type="checkbox" checked={updateExisting} onChange={(event) => setUpdateExisting(event.target.checked)} />{text(language, 'Mise à jour versionnée autorisée', 'Allow versioned updates')}</label></div><button disabled={!online || busy || !importFile || (importKind === 'documents' && !protocolId)} type="submit">{text(language, 'Analyser / importer', 'Analyze / import')}</button>{importResult && <pre className="data-preview">{JSON.stringify(importResult, null, 2)}</pre>}</form>
 
     <form className="panel" onSubmit={(event) => void submitRawData(event)}><h2>{text(language, 'Données brutes du protocole', 'Protocol raw data')}</h2>{!protocolId ? <p className="muted">{text(language, 'Ouvrez un protocole pour importer ses données brutes.', 'Open a protocol to import its raw data.')}</p> : <><div className="form-grid"><label>{text(language, 'Fichier CSV, JSON ou XML', 'CSV, JSON or XML file')}<input type="file" required accept=".csv,.json,.xml" onChange={(event) => setRawFile(event.target.files?.[0] ?? null)} /></label><label>Format<select value={rawFormat} onChange={(event) => setRawFormat(event.target.value)}><option value="csv">CSV</option><option value="json">JSON</option><option value="xml">XML</option></select></label><label>{text(language, 'Unité normalisée', 'Normalized unit')}<input required value={rawUnit} onChange={(event) => setRawUnit(event.target.value)} /></label><label>Result ID (optionnel)<input value={rawResultId} onChange={(event) => setRawResultId(event.target.value)} /></label></div><button disabled={!online || busy || !rawFile} type="submit">{text(language, 'Importer et normaliser', 'Import and normalize')}</button></>}
-      {rawItems.map((item) => <article className="conflict" key={item.id}><strong>{item.format} · {item.record_count} · {item.unit}</strong><code>{item.records_sha256}</code><p className="muted">{displayDate(item.created_at, language)}</p><div className="button-row"><button className="secondary" disabled={!online || busy} onClick={() => void showRecords(item)}>{text(language, 'Voir 100 enregistrements', 'View 100 records')}</button><button className="secondary" disabled={!online || busy} onClick={() => void download(`/api/raw-data/${item.id}/source`, `qserve-raw-${item.id}`)}>{text(language, 'Source originale', 'Original source')}</button></div></article>)}
-      {records.length > 0 && <pre className="data-preview">{JSON.stringify(records, null, 2)}</pre>}
+      {rawItems.map((item) => <article className="conflict" key={item.id}><strong>{item.format} · {item.record_count} · {item.unit}</strong><code>{item.records_sha256}</code><p className="muted">{displayDate(item.created_at, language)}</p><div className="button-row"><button type="button" className="secondary" disabled={!online || busy} onClick={() => void showRecords(item, 0)}>{text(language, 'Voir les enregistrements', 'View records')}</button><button type="button" className="secondary" disabled={!online || busy} onClick={() => void download(`/api/raw-data/${item.id}/source`, `qserve-raw-${item.id}`)}>{text(language, 'Source originale', 'Original source')}</button></div></article>)}
+      {recordItem && <div className="data-viewer"><p role="status">{recordStart}–{recordEnd} {text(language, 'sur', 'of')} {recordTotal}</p>{records.length > 0 && <pre className="data-preview" tabIndex={0} aria-label={text(language, 'Enregistrements bruts', 'Raw records')}>{JSON.stringify(records, null, 2)}</pre>}<div className="button-row"><button type="button" className="secondary" disabled={!online || busy || recordOffset === 0} onClick={() => void showRecords(recordItem, Math.max(0, recordOffset - RAW_PAGE_SIZE))}>{text(language, 'Précédent', 'Previous')}</button><button type="button" className="secondary" disabled={!online || busy || recordEnd >= recordTotal} onClick={() => void showRecords(recordItem, recordOffset + RAW_PAGE_SIZE)}>{text(language, 'Suivant', 'Next')}</button></div></div>}
     </form>
 
     {hasPermission(user, 'backup.read') && <div className="panel"><h2>{text(language, 'Continuité et archives', 'Continuity and archives')}</h2><div className="button-row">{hasPermission(user, 'backup.admin') && <button disabled={!online || busy} onClick={() => void createBackup('backups')}>{text(language, 'Créer un backup signé', 'Create signed backup')}</button>}{hasPermission(user, 'archive.admin') && <button className="secondary" disabled={!online || busy} onClick={() => void createBackup('archive')}>{text(language, 'Créer une archive de fin de vie', 'Create end-of-life archive')}</button>}</div>{backups.map((item) => <article className="conflict" key={item.id}><strong>{item.kind} · {item.status}</strong><span>{item.filename} · {item.size_bytes} bytes</span><code>{item.sha256}</code><span className="muted">{displayDate(item.created_at, language)}</span>{item.status === 'completed' && (item.kind === 'backup' || item.kind === 'archive') && <button className="secondary" disabled={!online || busy} onClick={() => void download(`/api/admin/backups/${item.id}/content`, item.filename)}>{text(language, 'Télécharger', 'Download')}</button>}</article>)}</div>}

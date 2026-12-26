@@ -21,7 +21,7 @@ class Settings(BaseSettings):
         "https://localhost",
         "capacitor://localhost",
     ]
-    auto_create_tables: bool = True
+    auto_create_tables: bool = False
     access_token_minutes: int = 15
     refresh_token_days: int = 7
     offline_grant_hours: int = 168
@@ -33,7 +33,10 @@ class Settings(BaseSettings):
     rate_limit_sync: int = 240
     rate_limit_sensitive: int = 60
     max_upload_bytes: int = 25 * 1024 * 1024
+    max_json_bytes: int = Field(default=1024 * 1024, ge=1024)
     max_backup_bytes: int = 5 * 1024 * 1024 * 1024
+    max_backup_expanded_bytes: int = Field(default=10 * 1024**3, ge=1024 * 1024)
+    max_backup_expansion_ratio: float = Field(default=4.0, gt=0, le=20)
     maintenance_mode: bool = False
     time_drift_seconds: int = 300
     signing_private_key: SecretStr | None = None

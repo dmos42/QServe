@@ -87,6 +87,10 @@ const fr = {
   auditValid: 'Chaîne d’audit valide',
   exportAudit: 'Exporter l’audit CSV',
   search: 'Rechercher',
+  searchResults: 'Résultats de recherche',
+  searching: 'Recherche…',
+  noSearchResults: 'Aucun résultat sur le serveur.',
+  reportApprovalRequired: 'L’approbation finale est requise avant le téléchargement.',
   loadMore: 'Charger 100 de plus',
   allSites: 'Tous les sites',
 };
@@ -178,6 +182,10 @@ const en: typeof fr = {
   auditValid: 'Audit chain is valid',
   exportAudit: 'Export audit CSV',
   search: 'Search',
+  searchResults: 'Search results',
+  searching: 'Searching…',
+  noSearchResults: 'No server results found.',
+  reportApprovalRequired: 'Final approval is required before download.',
   loadMore: 'Load 100 more',
   allSites: 'All sites',
 };

@@ -222,12 +222,17 @@ def send_smtp(settings: Settings, user: User, item: Notification) -> None:
 def dispatch_pending(
     db: Session, settings: Settings, context: AuthContext, limit: int = 100
 ) -> dict[str, Any]:
-    items = db.scalars(
+    statement = (
         select(Notification)
         .where(Notification.status == "pending")
         .order_by(Notification.created_at)
         .limit(limit)
-    ).all()
+    )
+    if db.get_bind().dialect.name == "postgresql":
+        statement = statement.with_for_update(skip_locked=True).execution_options(
+            populate_existing=True
+        )
+    items = db.scalars(statement).all()
     sent = 0
     failed = 0
     errors: list[dict[str, str]] = []
@@ -243,7 +248,7 @@ def dispatch_pending(
         except (OSError, RuntimeError, ValueError, smtplib.SMTPException) as exc:
             item.status = "failed"
             failed += 1
-            errors.append({"notification_id": str(item.id), "error": str(exc)})
+            errors.append({"notification_id": str(item.id), "error": type(exc).__name__})
         record_audit(
             db,
             f"notification.{item.status}",

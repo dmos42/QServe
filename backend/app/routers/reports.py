@@ -9,7 +9,7 @@ from starlette.background import BackgroundTask
 
 from app.audit import record_audit
 from app.db import get_db
-from app.dependencies import AuthContext, authorize, get_auth_context
+from app.dependencies import AuthContext, authorize, get_auth_context, user_has_permission
 from app.models import ProtocolStatus, Report
 from app.routers.common import get_protocol
 from app.schemas import ReportCreate
@@ -100,7 +100,11 @@ def download_dossier(
         raise HTTPException(status_code=404, detail="Report not found")
     protocol = get_protocol(db, report.protocol_id)
     authorize(context, "inspection.read", protocol.site_id, protocol.domain)
-    output = build_dossier(db, report)
+    output = build_dossier(
+        db,
+        report,
+        user_has_permission(context.user, "audit.read", None, protocol.domain),
+    )
     record_audit(
         db,
         "inspection.dossier_exported",

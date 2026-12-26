@@ -12,7 +12,7 @@ from app.audit import record_audit
 from app.db import get_db
 from app.dependencies import AuthContext, get_auth_context
 from app.models import AuthSession, OfflineGrant, User, UserRole, utcnow
-from app.schemas import LoginRequest, MfaDisable, MfaEnable, RefreshRequest, user_payload
+from app.schemas import LoginRequest, MfaDisable, MfaEnable, MfaEnroll, RefreshRequest, user_payload
 from app.security import as_utc, new_token, token_digest, user_can_authenticate, verify_password
 from app.services.mfa import (
     encrypt_secret,
@@ -22,7 +22,7 @@ from app.services.mfa import (
     provisioning_uri,
     verify_mfa,
 )
-from app.services.rate_limit import anonymous_rate_limit
+from app.services.rate_limit import anonymous_rate_limit, authenticated_rate_limit
 from app.services.signing import SigningService, get_signing_service
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -273,12 +273,16 @@ def mfa_status(context: AuthContext = Depends(get_auth_context)) -> dict[str, An
 
 @router.post("/mfa/enroll")
 def enroll_mfa(
+    payload: MfaEnroll,
     response: Response,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     if context.user.mfa_enabled:
         raise HTTPException(status_code=409, detail="MFA is already enabled")
+    if not verify_password(context.user.password_hash, payload.password):
+        raise HTTPException(status_code=401, detail="Re-authentication failed")
     secret = new_secret()
     context.user.mfa_secret = encrypt_secret(secret)
     context.user.mfa_enabled = False
@@ -314,9 +318,12 @@ def enable_mfa(
     response: Response,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     if context.user.mfa_enabled:
         raise HTTPException(status_code=409, detail="MFA is already enabled")
+    if not verify_password(context.user.password_hash, payload.password):
+        raise HTTPException(status_code=401, detail="Re-authentication failed")
     if not context.user.mfa_secret or not verify_mfa(context.user, payload.code):
         raise HTTPException(status_code=401, detail="Invalid MFA code")
     context.user.mfa_enabled = True
@@ -355,6 +362,7 @@ def disable_mfa(
     payload: MfaDisable,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     if not context.user.mfa_enabled:
         raise HTTPException(status_code=409, detail="MFA is not enabled")

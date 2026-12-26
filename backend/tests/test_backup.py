@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import zipfile
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -192,6 +193,8 @@ def test_restore_rolls_back_database_and_storage_on_failure(
         ).first()
         assert failed is not None
         assert failed.storage_uri is None
+        assert failed.details["error"] == "RuntimeError"
+        assert "Simulated restore interruption" not in str(failed.details)
 
 
 def test_restore_rejects_files_missing_from_signed_manifest(
@@ -211,3 +214,37 @@ def test_restore_rejects_files_missing_from_signed_manifest(
     monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     response = restore(env, tampered, hashlib.sha256(tampered).hexdigest())
     assert response.status_code == 422
+
+
+def test_archive_expansion_limit_is_enforced_before_manifest_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "max_backup_expanded_bytes", 1024 * 1024)
+    monkeypatch.setattr(settings, "max_backup_expansion_ratio", 1.0)
+    archive = tmp_path / "expanded.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+        output.writestr("payload.bin", b"x" * (2 * 1024 * 1024))
+    with pytest.raises(ValueError, match="safety limits"):
+        backup_service.verify_archive(archive, tmp_path / "content", settings)
+
+
+def test_verify_archive_bounds_every_compressed_stream_read(
+    env: Environment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_asset(env, code="EQ-BOUNDED-READ")
+    settings = get_settings()
+    monkeypatch.setattr(settings, "maintenance_mode", True)
+    created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
+    assert created.status_code == 201, created.text
+    archive = tmp_path / "backup.zip"
+    archive.write_bytes(download(env, created.json()["id"]))
+    original_read = zipfile.ZipExtFile.read
+
+    def bounded_read(stream: zipfile.ZipExtFile, size: int = -1) -> bytes:
+        assert 0 <= size <= 1024 * 1024, f"Unbounded ZIP read: {size}"
+        return original_read(stream, size)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", bounded_read)
+    manifest = backup_service.verify_archive(archive, tmp_path / "content", settings)
+    assert manifest["format"] == "qserve-backup-1"

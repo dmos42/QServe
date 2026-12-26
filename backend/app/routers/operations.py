@@ -11,7 +11,13 @@ from sqlalchemy.orm import Session, joinedload
 from app.audit import record_audit
 from app.config import get_settings
 from app.db import get_db
-from app.dependencies import AuthContext, authorize, authorize_any, get_auth_context
+from app.dependencies import (
+    AuthContext,
+    authorize,
+    authorize_any,
+    get_auth_context,
+    user_has_permission,
+)
 from app.models import (
     Asset,
     Attachment,
@@ -22,13 +28,13 @@ from app.models import (
     Protocol,
     ProtocolResult,
     Report,
-    Signature,
+    WorkflowTask,
     utcnow,
 )
 from app.routers.attachments import attachment_payload
 from app.routers.common import can, get_protocol
 from app.routers.protocols import deviation_payload
-from app.schemas import asset_payload, protocol_payload
+from app.schemas import asset_payload, protocol_payload, template_payload
 from app.services.execution import result_payload
 from app.services.notifications import (
     dispatch_pending,
@@ -38,6 +44,12 @@ from app.services.notifications import (
 from app.services.reports import report_payload
 from app.services.scopes import permission_scope, requested_scope
 from app.services.signatures import signature_payload
+from app.services.traceability import (
+    build_related_entities,
+    load_related_audit_events,
+    load_related_signatures,
+)
+from app.services.workflow_tasks import task_payload, workflow_payload
 
 router = APIRouter(prefix="/api", tags=["operations"])
 
@@ -191,24 +203,28 @@ def inspection_protocol(
         .where(Attachment.protocol_id == protocol.id, Attachment.deleted_at.is_(None))
         .order_by(Attachment.created_at)
     ).all()
-    entity_ids = [
-        str(protocol.id),
-        *(str(item.id) for item in results),
-        *(str(item.id) for item in deviations),
-        *(str(item.id) for item in reports),
-    ]
-    signatures = db.scalars(
-        select(Signature).where(Signature.entity_id.in_(entity_ids)).order_by(Signature.signed_at)
+    tasks = db.scalars(
+        select(WorkflowTask)
+        .where(WorkflowTask.protocol_id == protocol.id)
+        .order_by(WorkflowTask.stage, WorkflowTask.position, WorkflowTask.created_at)
     ).all()
-    events = db.scalars(
-        select(AuditEvent).where(AuditEvent.entity_id.in_(entity_ids)).order_by(AuditEvent.id)
-    ).all()
+    entities = build_related_entities(
+        db,
+        protocol,
+        reports,
+        user_has_permission(context.user, "audit.read", None, protocol.domain),
+    )
+    signatures = load_related_signatures(db, entities)
+    events = load_related_audit_events(db, entities, signatures)
     snapshot = {
         "mode": "read_only",
         "protocol": protocol_payload(protocol),
         "asset": asset_payload(protocol.asset),
+        "template": template_payload(protocol.template),
+        "workflow": workflow_payload(protocol.workflow) if protocol.workflow else None,
         "results": [result_payload(item) for item in results],
         "deviations": [deviation_payload(item) for item in deviations],
+        "tasks": [task_payload(item) for item in tasks],
         "reports": [report_payload(item) for item in reports],
         "attachments": [attachment_payload(item) for item in attachments],
         "signatures": [signature_payload(item) for item in signatures],

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session, joinedload
 from app.audit import record_audit
 from app.dependencies import AuthContext, user_has_permission
 from app.models import Protocol, ProtocolStatus, User, UserRole, WorkflowTask, utcnow
-from app.security import user_can_authenticate
+from app.security import as_utc, user_can_authenticate
+from app.services.concurrency import lock_protocol
 
 TASK_MODES = {"parallel", "sequential"}
 STATUSES = {item.value for item in ProtocolStatus}
@@ -127,6 +128,27 @@ def task_payload(task: WorkflowTask) -> dict[str, Any]:
     }
 
 
+def role_assignment_matches(
+    assignment: UserRole,
+    role_names: set[str],
+    protocol: Protocol,
+    now: datetime,
+) -> bool:
+    permissions = assignment.role.permissions or []
+    granted = (
+        "task.complete" in permissions
+        or "*" in permissions
+        or any(item.endswith(".*") and "task.complete".startswith(item[:-1]) for item in permissions)
+    )
+    return (
+        assignment.role.name in role_names
+        and granted
+        and (assignment.expires_at is None or as_utc(assignment.expires_at) > now)
+        and (assignment.site_id is None or assignment.site_id == protocol.site_id)
+        and (assignment.domain is None or assignment.domain == protocol.domain)
+    )
+
+
 def resolve_assignees(db: Session, protocol: Protocol, definition: dict[str, Any]) -> list[User]:
     users = (
         db.scalars(select(User).options(joinedload(User.roles).joinedload(UserRole.role)))
@@ -136,13 +158,17 @@ def resolve_assignees(db: Session, protocol: Protocol, definition: dict[str, Any
     explicit = {str(value) for value in definition.get("assignees", [])}
     roles = set(definition.get("assignee_roles", []))
     resolved: dict[UUID, User] = {}
+    now = utcnow()
     for user in users:
         if not user_can_authenticate(user) or not user_has_permission(
             user, "task.complete", protocol.site_id, protocol.domain
         ):
             continue
         explicit_match = str(user.id) in explicit
-        role_match = any(assignment.role.name in roles for assignment in user.roles)
+        role_match = any(
+            role_assignment_matches(assignment, roles, protocol, now)
+            for assignment in user.roles
+        )
         if explicit_match or role_match:
             resolved[user.id] = user
     missing = explicit - {str(user.id) for user in resolved.values()}
@@ -156,6 +182,7 @@ def resolve_assignees(db: Session, protocol: Protocol, definition: dict[str, Any
 def create_tasks_for_stage(
     db: Session, protocol: Protocol, stage: str, context: AuthContext
 ) -> list[WorkflowTask]:
+    protocol = lock_protocol(db, protocol.id)
     snapshot = protocol.workflow_snapshot or {}
     definitions = [item for item in snapshot.get("tasks", []) if item.get("stage") == stage]
     created: list[WorkflowTask] = []

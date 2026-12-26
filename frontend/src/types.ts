@@ -241,6 +241,7 @@ export interface WorkflowDefinition {
 export interface WorkflowTask {
   id: string;
   protocol_id: string;
+  protocol_code?: string;
   stage: string;
   step_key: string;
   position: number;
@@ -338,4 +339,67 @@ export interface MfaEnrollment {
   manual_secret: string;
   qr_code_data_uri: string;
   status: MfaStatus;
+}
+
+export interface InspectionResult {
+  id: string;
+  step_key: string;
+  version: number;
+  acceptance_status: string;
+}
+
+export interface InspectionDeviation {
+  id: string;
+  step_key: string | null;
+  description: string;
+  status: string;
+  version: number;
+}
+
+export interface InspectionTask {
+  id: string;
+  stage: string;
+  step_key: string;
+  status: string;
+  due_at: string | null;
+}
+
+export interface InspectionAttachment {
+  id: string;
+  original_name: string;
+  sha256: string;
+}
+
+export interface InspectionSignature {
+  id: string;
+  entity_type: string;
+  entity_id: string;
+  meaning: string;
+  signer_id: string;
+  signed_at: string;
+}
+
+export interface InspectionAuditEvent {
+  id: number;
+  event_id: string;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  occurred_at: string;
+  hash: string;
+}
+
+export interface InspectionSnapshot {
+  mode: string;
+  protocol: Protocol;
+  asset: Asset;
+  template: Template;
+  workflow: WorkflowDefinition | null;
+  results: InspectionResult[];
+  deviations: InspectionDeviation[];
+  tasks: InspectionTask[];
+  reports: Report[];
+  attachments: InspectionAttachment[];
+  signatures: InspectionSignature[];
+  audit_trail: InspectionAuditEvent[];
 }

@@ -1,13 +1,24 @@
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event, select
 
+from app.audit import ZERO_HASH
 from app.config import get_settings
-from app.models import Asset, Notification, Protocol, Role, Site, User, UserRole
+from app.models import (
+    Asset,
+    AuditEvent,
+    Notification,
+    Protocol,
+    Role,
+    Signature,
+    Site,
+    User,
+    UserRole,
+)
 from app.services import notifications as notification_service
 from tests.conftest import (
     Environment,
@@ -15,6 +26,7 @@ from tests.conftest import (
     create_effective_template,
     create_running_protocol,
 )
+from tests.test_workflows import create_protocol_with_workflow
 
 
 def test_search_and_dashboard_respect_site_scope(env: Environment) -> None:
@@ -99,6 +111,58 @@ def test_inspection_snapshot_is_read_only_and_audited(env: Environment) -> None:
     assert mutation.status_code == 403
 
 
+def test_inspection_does_not_mix_entity_types_with_identical_ids(env: Environment) -> None:
+    protocol, _ = create_running_protocol(env)
+    rogue_signature = Signature(
+        entity_type="template",
+        entity_id=protocol["id"],
+        entity_version=1,
+        meaning="review",
+        signer_id=env.users["admin"].id,
+        record_hash="0" * 64,
+        manifest={},
+        previous_hash=ZERO_HASH,
+        hash=uuid4().hex,
+        detached_signature="",
+        reauth_method="password",
+    )
+    rogue_event = AuditEvent(
+        entity_type="unrelated",
+        entity_id=protocol["id"],
+        action="unrelated",
+        previous_hash=ZERO_HASH,
+        hash=uuid4().hex,
+    )
+    env.db.add_all([rogue_signature, rogue_event])
+    env.db.commit()
+
+    response = env.client.get(
+        f"/api/inspection/protocols/{protocol['id']}", headers=env.headers("auditor")
+    )
+    assert response.status_code == 200, response.text
+    assert str(rogue_signature.id) not in {
+        item["id"] for item in response.json()["signatures"]
+    }
+    assert str(rogue_event.event_id) not in {
+        item["event_id"] for item in response.json()["audit_trail"]
+    }
+
+
+def test_inspection_snapshot_contains_multi_level_traceability(env: Environment) -> None:
+    protocol, tasks = create_protocol_with_workflow(env)
+    response = env.client.get(
+        f"/api/inspection/protocols/{protocol['id']}", headers=env.headers("auditor")
+    )
+    assert response.status_code == 200, response.text
+    snapshot = response.json()
+    assert snapshot["template"]["id"] == protocol["template_id"]
+    assert snapshot["workflow"]["id"] == protocol["workflow_id"]
+    assert {item["id"] for item in snapshot["tasks"]} == {
+        item["id"] for item in tasks.values()
+    }
+    assert "workflow" in {item["entity_type"] for item in snapshot["signatures"]}
+
+
 class FakeSMTP:
     messages: list[EmailMessage] = []
 
@@ -144,6 +208,23 @@ def test_smtp_dispatch_uses_configured_internal_relay(
         env.db.scalars(select(Notification).where(Notification.status == "sent")).first()
         is not None
     )
+
+
+def test_smtp_errors_do_not_expose_internal_details(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_running_protocol(env)
+
+    def fail_delivery(*args: Any) -> None:
+        raise RuntimeError("smtp.internal secret detail")
+
+    monkeypatch.setattr(notification_service, "send_smtp", fail_delivery)
+    response = env.client.post("/api/notifications/dispatch", headers=env.headers("admin"))
+    assert response.status_code == 200, response.text
+    assert response.json()["failed"] >= 1
+    assert response.json()["errors"]
+    assert all(item["error"] == "RuntimeError" for item in response.json()["errors"])
+    assert "secret detail" not in response.text
 
 
 def test_dashboard_aggregates_large_volume_with_bounded_queries(env: Environment) -> None:

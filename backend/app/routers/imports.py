@@ -64,8 +64,6 @@ def require_batch(db: Session, batch_id: UUID) -> ImportBatch:
 
 
 def can_read_batch(context: AuthContext, batch: ImportBatch) -> bool:
-    if batch.created_by == context.user.id:
-        return True
     scopes = batch.report.get("scopes", []) if isinstance(batch.report, dict) else []
     if not scopes:
         return can(context, "import.read", None, None)
@@ -328,10 +326,22 @@ def list_imports(
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
     authorize_any(context, "import.read")
-    batches = db.scalars(
-        select(ImportBatch).order_by(ImportBatch.created_at.desc()).limit(200)
-    ).all()
-    return [import_payload(batch) for batch in batches if can_read_batch(context, batch)]
+    accessible: list[ImportBatch] = []
+    offset = 0
+    while len(accessible) < 200:
+        batches = db.scalars(
+            select(ImportBatch)
+            .order_by(ImportBatch.created_at.desc(), ImportBatch.id.desc())
+            .offset(offset)
+            .limit(200)
+        ).all()
+        if not batches:
+            break
+        accessible.extend(batch for batch in batches if can_read_batch(context, batch))
+        offset += len(batches)
+        if len(batches) < 200:
+            break
+    return [import_payload(batch) for batch in accessible[:200]]
 
 
 @router.get("/{batch_id}")

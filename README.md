@@ -6,7 +6,7 @@ QServe est une application interne FOSS de gestion des protocoles et rapports de
 
 **Socle de développement avancé, validation GxP de production non approuvée.** Les tests automatisés ne constituent pas une validation de production. Les écarts ouverts, les limites et les approbations sponsor/AQ/Affaires réglementaires/CSV/DSI restantes sont listés dans le [plan et rapport de validation](docs/06-validation.md).
 
-Dernier test de charge jetable : PostgreSQL, 4 sites, 120 utilisateurs simultanés, 2 000 assets et 2 000 protocoles ; 2 802 requêtes, 0 échec, p95 agrégée environ 3,0 s sur 4 CPU avec un worker. Ce résultat ne qualifie ni le multi-worker ni l'infrastructure cible.
+Ancien test de charge jetable, antérieur à la présente revue : PostgreSQL, 4 sites, 120 utilisateurs simultanés, 2 000 assets et 2 000 protocoles ; 2 802 requêtes, 0 échec, p95 agrégée environ 3,0 s sur 4 CPU avec un worker. Ce résultat historique n'est pas une preuve de performance de la version actuelle et ne qualifie ni le multi-worker ni l'infrastructure cible.
 
 ## Documents de référence
 
@@ -17,6 +17,7 @@ Dernier test de charge jetable : PostgreSQL, 4 sites, 120 utilisateurs simultan�
 - [Analyse de risques et traçabilité](docs/05-risques-tracabilite.md)
 - [Plan et rapport de validation GAMP 5/CSA](docs/06-validation.md)
 - [Formation, changements, revalidation et limites](docs/07-lifecycle-limites.md)
+- [Revue UX et benchmark concurrent heuristique](docs/08-revue-ux-concurrence.md)
 - [Runbook d'exploitation privé](docs/operations/runbook.md)
 - [Décisions d'architecture](docs/adr/)
 
@@ -53,14 +54,16 @@ Ouvrir `http://127.0.0.1:5173`. Ne pas utiliser ce bootstrap de développement p
 ## Vérifications
 
 ```bash
-make test          # pytest, Ruff, mypy, pip-audit, TypeScript, Vitest, build et npm audit
+make test          # pytest, Ruff, mypy, audits, TypeScript, Vitest, build et différentiel acceptance
 make test-e2e      # Chromium, Firefox, WebKit et mobile Chromium avec vrai backend
 make test-android  # nécessite JDK et SDK Android ; produit un APK release non signé
 ```
 
-La CI GitHub exécute aussi les 78 tests backend avec un vrai service PostgreSQL et le build Android `assembleRelease`, avec un timeout borné par job. Un artefact non signé n'est pas un artefact de production à distribuer.
+La CI GitHub exécute la suite backend avec un vrai service PostgreSQL, le différentiel acceptance et le build Android `assembleRelease`, avec un timeout borné par job. Un artefact non signé n'est pas un artefact de production à distribuer.
 
-Dernières preuves locales du 26/12/2026 : 76 tests backend passés et 2 tests PostgreSQL ignorés faute de base jetable, 30 tests Vitest et 13 tests Playwright passés. Les listings assets/protocoles/modèles/workflows acceptent `offset`/`limit` (500 par défaut, 500 maximum), filtrent le RBAC avant pagination et sont chargés par pages de 100 dans le client. Le hors ligne est testé à temps contrôlé jusqu'à 168 h, avec révocation sans repli et isolation des coffres sur appareil partagé.
+Dernières preuves locales du 26/12/2026 : **117 tests backend passés sans skip sur PostgreSQL 17 jetable**, Ruff et mypy passent ; **34 tests Vitest**, typecheck, build PWA et `npm audit` à 0 vulnérabilité ; **41 tests Playwright passés** sur Chromium, Firefox, WebKit et mobile Chromium. `pip-audit` ne signale aucune vulnérabilité connue hors exception documentée. Les 56 expressions et 33 schémas/évaluations acceptance partagés passent dans les deux moteurs, et le différentiel déterministe rejouable `make test-acceptance-differential` compare **966 cas avec 0 divergence de JSON canonique**.
+
+Les listings assets/protocoles/modèles/workflows acceptent `offset`/`limit` (500 par défaut, 500 maximum), filtrent le RBAC avant pagination et sont chargés par pages de 100 dans le client. Le hors ligne est testé à temps contrôlé jusqu'à 168 h, avec révocation sans repli et isolation des coffres sur appareil partagé. Les limites de recherche globale, de pagination des données brutes, d'archives signées non chiffrées et de qualification cible restent explicites dans le [rapport de validation](docs/06-validation.md) et le [runbook](docs/operations/runbook.md).
 
 Pour PostgreSQL local, définir `QSERVE_TEST_POSTGRESQL_URL` avant `pytest backend/tests/test_postgresql.py`. Pour le test H-MAX, utiliser uniquement une base jetable avec `backend/loadtest/seed.py` et les confirmations documentées dans ce script.
 

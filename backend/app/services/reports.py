@@ -7,6 +7,7 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 from fastapi import HTTPException
 from jinja2 import Environment
@@ -20,10 +21,9 @@ from weasyprint import Attachment as PdfAttachment
 from app.audit import record_audit
 from app.canonical import canonical_json, hash_value
 from app.config import get_settings
-from app.dependencies import AuthContext
+from app.dependencies import AuthContext, user_has_permission
 from app.models import (
     Attachment,
-    AuditEvent,
     Deviation,
     Protocol,
     ProtocolResult,
@@ -33,9 +33,16 @@ from app.models import (
 )
 from app.routers.protocols import deviation_payload
 from app.schemas import asset_payload, protocol_payload, template_payload
+from app.services.concurrency import lock_protocol
 from app.services.execution import result_payload
 from app.services.signatures import signature_payload
 from app.services.signing import get_signing_service
+from app.services.spreadsheet import spreadsheet_cell
+from app.services.traceability import (
+    build_related_entities,
+    load_related_audit_events,
+    load_related_signatures,
+)
 
 TEMPLATE = """<!doctype html>
 <html lang="{{ language }}">
@@ -203,24 +210,34 @@ def build_report_content(
     }
 
 
-def related_signatures(db: Session, protocol: Protocol, report: Report) -> list[Signature]:
-    result_ids = set(
-        db.scalars(select(ProtocolResult.id).where(ProtocolResult.protocol_id == protocol.id))
-    )
-    deviation_ids = set(
-        db.scalars(select(Deviation.id).where(Deviation.protocol_id == protocol.id))
-    )
-    related = {str(protocol.id), str(protocol.template_id), str(report.id)} | {
-        str(item) for item in result_ids | deviation_ids
-    }
-    return list(
-        db.scalars(
-            select(Signature).where(Signature.entity_id.in_(related)).order_by(Signature.signed_at)
-        ).all()
-    )
+def report_content_hash(content: dict[str, Any], version: Any) -> str:
+    if version == 1:
+        return hash_value(content)
+    if version != 2:
+        raise HTTPException(status_code=409, detail="Unsupported report content hash version")
+    stable = dict(content)
+    protocol = dict(stable.get("protocol", {}))
+    protocol.pop("version", None)
+    stable["protocol"] = protocol
+    return hash_value(stable)
 
 
-def render_report(db: Session, report: Report, final: bool) -> tuple[Path, str, str | None]:
+def related_signatures(
+    db: Session,
+    protocol: Protocol,
+    report: Report,
+    include_global_audit: bool = False,
+) -> list[Signature]:
+    entities = build_related_entities(db, protocol, [report], include_global_audit)
+    return load_related_signatures(db, entities)
+
+
+def render_report(
+    db: Session,
+    report: Report,
+    final: bool,
+    include_global_audit: bool = False,
+) -> tuple[Path, str, str | None]:
     protocol = db.get(Protocol, report.protocol_id)
     if protocol is None:
         raise HTTPException(status_code=404, detail="Protocol not found")
@@ -229,9 +246,9 @@ def render_report(db: Session, report: Report, final: bool) -> tuple[Path, str, 
     directory.mkdir(parents=True, exist_ok=True)
     suffix = "final" if final else "draft"
     destination = directory / f"report-{suffix}.pdf"
-    temporary = directory / f"report-{suffix}-{os.getpid()}.tmp"
+    temporary = directory / f"report-{suffix}-{uuid4().hex}.tmp"
     content = report.manifest["content"]
-    signatures = related_signatures(db, protocol, report)
+    signatures = related_signatures(db, protocol, report, include_global_audit)
     language = report.language
     html = (
         Environment(autoescape=True)
@@ -282,6 +299,7 @@ def render_report(db: Session, report: Report, final: bool) -> tuple[Path, str, 
 def create_report(
     db: Session, protocol: Protocol, conclusion: str, language: str, context: AuthContext
 ) -> Report:
+    protocol = lock_protocol(db, protocol.id)
     content = build_report_content(db, protocol, conclusion, language)
     version = (
         db.scalar(
@@ -299,12 +317,23 @@ def create_report(
         status="draft",
         pdf_path="",
         pdf_sha256="",
-        manifest={"content_hash": hash_value(content), "content": content},
+        manifest={
+            "content_hash_version": 2,
+            "content_hash": report_content_hash(content, 2),
+            "content": content,
+        },
         created_by=context.user.id,
     )
     db.add(report)
     db.flush()
-    path, pdf_hash, _ = render_report(db, report, final=False)
+    path, pdf_hash, _ = render_report(
+        db,
+        report,
+        final=False,
+        include_global_audit=user_has_permission(
+            context.user, "audit.read", None, protocol.domain
+        ),
+    )
     report.pdf_path = str(path)
     report.pdf_sha256 = pdf_hash
     report.manifest["draft_pdf"] = {"path": str(path), "sha256": pdf_hash}
@@ -327,13 +356,24 @@ def approve_and_finalize_report(
 ) -> Signature:
     from app.services.signatures import create_signature
 
-    protocol = db.get(Protocol, report.protocol_id)
-    assert protocol is not None
+    protocol = lock_protocol(db, report.protocol_id)
+    locked_report = db.scalar(
+        select(Report)
+        .where(Report.id == report.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_report is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    if locked_report.status != "draft":
+        raise HTTPException(status_code=409, detail="Only draft reports can be finalized")
+    report = locked_report
     content = report.manifest["content"]
-    if hash_value(content) != report.manifest["content_hash"]:
+    hash_version = report.manifest.get("content_hash_version", 1)
+    if report_content_hash(content, hash_version) != report.manifest["content_hash"]:
         raise HTTPException(status_code=409, detail="Report content hash is invalid")
     current = build_report_content(db, protocol, content["conclusion"], report.language)
-    if hash_value(current) != report.manifest["content_hash"]:
+    if report_content_hash(current, hash_version) != report.manifest["content_hash"]:
         raise HTTPException(status_code=409, detail="Report is stale; create a new version")
     signature = create_signature(
         db,
@@ -348,7 +388,14 @@ def approve_and_finalize_report(
     )
     report.status = "finalizing"
     db.flush()
-    path, pdf_hash, detached = render_report(db, report, final=True)
+    path, pdf_hash, detached = render_report(
+        db,
+        report,
+        final=True,
+        include_global_audit=user_has_permission(
+            context.user, "audit.read", None, protocol.domain
+        ),
+    )
     report.manifest["final_pdf"] = {
         "path": str(path),
         "sha256": pdf_hash,
@@ -418,7 +465,11 @@ def verify_report_pdf(db: Session, report: Report) -> dict[str, Any]:
     }
 
 
-def build_dossier(db: Session, report: Report) -> tempfile.SpooledTemporaryFile[bytes]:
+def build_dossier(
+    db: Session,
+    report: Report,
+    include_global_audit: bool = False,
+) -> tempfile.SpooledTemporaryFile[bytes]:
     protocol = db.get(Protocol, report.protocol_id)
     if protocol is None:
         raise HTTPException(status_code=404, detail="Protocol not found")
@@ -452,32 +503,18 @@ def build_dossier(db: Session, report: Report) -> tempfile.SpooledTemporaryFile[
                 }
             ),
         )
-        signatures = related_signatures(db, protocol, report)
+        entities = build_related_entities(db, protocol, [report], include_global_audit)
+        signatures = load_related_signatures(db, entities)
         add_bytes(
             "signatures/signatures.json",
             canonical_json([signature_payload(item) for item in signatures]),
         )
-        related_ids = {str(protocol.id), str(report.id), str(protocol.template_id)} | {
-            item.entity_id for item in signatures
-        }
-        result_ids = db.scalars(
-            select(ProtocolResult.id).where(ProtocolResult.protocol_id == protocol.id)
-        ).all()
-        deviation_ids = db.scalars(
-            select(Deviation.id).where(Deviation.protocol_id == protocol.id)
-        ).all()
         attachment_items = db.scalars(
             select(Attachment).where(
                 Attachment.protocol_id == protocol.id, Attachment.deleted_at.is_(None)
             )
         ).all()
-        related_ids |= {str(item) for item in set(result_ids) | set(deviation_ids)}
-        related_ids |= {str(item.id) for item in attachment_items}
-        events = [
-            item
-            for item in db.scalars(select(AuditEvent).order_by(AuditEvent.id))
-            if item.entity_id in related_ids
-        ]
+        events = load_related_audit_events(db, entities, signatures)
         add_bytes(
             "audit/audit.json",
             canonical_json(
@@ -506,16 +543,19 @@ def build_dossier(db: Session, report: Report) -> tempfile.SpooledTemporaryFile[
         for item in events:
             writer.writerow(
                 [
-                    item.id,
-                    item.occurred_at.isoformat(),
-                    item.action,
-                    item.entity_type,
-                    item.entity_id,
-                    item.reason,
-                    item.hash,
+                    spreadsheet_cell(value)
+                    for value in (
+                        item.id,
+                        item.occurred_at.isoformat(),
+                        item.action,
+                        item.entity_type,
+                        item.entity_id,
+                        item.reason,
+                        item.hash,
+                    )
                 ]
             )
-        add_bytes("audit/audit.csv", csv_output.getvalue().encode())
+        add_bytes("audit/audit.csv", csv_output.getvalue().encode("utf-8-sig"))
         for attachment_item in attachment_items:
             path = Path(attachment_item.storage_uri)
             add_bytes(

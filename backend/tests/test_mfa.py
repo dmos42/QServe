@@ -15,7 +15,9 @@ from tests.conftest import (
 
 
 def enroll(env: Environment, username: str) -> str:
-    response = env.client.post("/api/auth/mfa/enroll", headers=env.headers(username))
+    response = env.client.post(
+        "/api/auth/mfa/enroll", json={"password": PASSWORD}, headers=env.headers(username)
+    )
     assert response.status_code == 200, response.text
     secret = response.json()["manual_secret"]
     assert response.json()["qr_code_data_uri"].startswith("data:image/png;base64,")
@@ -29,7 +31,7 @@ def enroll(env: Environment, username: str) -> str:
 def enable(env: Environment, username: str, secret: str) -> list[str]:
     response = env.client.post(
         "/api/auth/mfa/enable",
-        json={"code": pyotp.TOTP(secret).now()},
+        json={"password": PASSWORD, "code": pyotp.TOTP(secret).now()},
         headers=env.headers(username),
     )
     assert response.status_code == 200, response.text

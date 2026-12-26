@@ -74,7 +74,10 @@ def check_rate_limit(db: Session, request: Request, scope: str, identity: str) -
     count = atomic_bucket_count(db, key, started)
     if count is None:
         bucket = db.scalar(
-            select(RateLimitBucket).where(RateLimitBucket.key == key).with_for_update()
+            select(RateLimitBucket)
+            .where(RateLimitBucket.key == key)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if bucket is None:
             bucket = RateLimitBucket(key=key, window_started_at=started, count=0)

@@ -12,6 +12,7 @@ from app.models import Deviation, DeviationStatus, Protocol, ProtocolResult, Pro
 from app.schemas import DeviationCreate, ResultInput
 from app.security import as_utc
 from app.services.acceptance import evaluate_acceptance
+from app.services.concurrency import lock_protocol
 from app.services.notifications import notify_users
 
 
@@ -38,6 +39,7 @@ def create_result(
     context: AuthContext,
     request_id: str,
 ) -> ProtocolResult:
+    protocol = lock_protocol(db, protocol.id)
     authorize(context, "protocol.execute", protocol.site_id, protocol.domain)
     if payload.device_id is not None and payload.device_id != context.session.device_id:
         raise HTTPException(status_code=403, detail="Device does not match authenticated session")
@@ -110,6 +112,7 @@ def create_deviation(
     context: AuthContext,
     request_id: str,
 ) -> Deviation:
+    protocol = lock_protocol(db, protocol.id)
     authorize(context, "deviation.create", protocol.site_id, protocol.domain)
     if ProtocolStatus(protocol.status) not in {
         ProtocolStatus.IN_PROGRESS,

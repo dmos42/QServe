@@ -92,6 +92,8 @@ jobs:
       - working-directory: frontend
         run: npm ci
       - working-directory: frontend
+        run: ../backend/.venv/bin/python tests/differential/run.py
+      - working-directory: frontend
         run: npx playwright install --with-deps chromium firefox webkit
       - run: echo "PYTHON_BIN=$GITHUB_WORKSPACE/backend/.venv/bin/python" >> "$GITHUB_ENV"
       - working-directory: frontend

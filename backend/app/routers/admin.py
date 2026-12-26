@@ -13,15 +13,9 @@ from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import AuditEvent, AuthSession, OfflineGrant, Role, User, UserRole, utcnow
 from app.schemas import RoleCreate, UserCreate, UserRoleCreate, user_payload
 from app.security import hash_password
+from app.services.spreadsheet import spreadsheet_cell
 
 router = APIRouter(prefix="/api", tags=["administration"])
-
-
-def spreadsheet_cell(value: Any) -> str:
-    text = "" if value is None else str(value)
-    if text.startswith(("=", "+", "-", "@")):
-        return f"'{text}"
-    return text
 
 
 @router.post("/admin/users", status_code=201)

@@ -3,7 +3,6 @@ from typing import Any
 from uuid import UUID
 
 import qrcode
-import qrcode.image.pure
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,6 +15,24 @@ from app.schemas import AssetCreate, AssetUpdate, SiteCreate, asset_payload
 from app.services.scopes import accessible_site_scope, permission_scope, requested_scope
 
 router = APIRouter(prefix="/api", tags=["assets"])
+
+
+def validate_parent(
+    db: Session,
+    site_id: UUID,
+    parent_id: UUID,
+    asset_id: UUID | None = None,
+) -> None:
+    seen: set[UUID] = set()
+    current_id: UUID | None = parent_id
+    while current_id is not None:
+        if current_id == asset_id or current_id in seen:
+            raise HTTPException(status_code=422, detail="Invalid parent asset")
+        seen.add(current_id)
+        parent = db.get(Asset, current_id)
+        if parent is None or parent.site_id != site_id or parent.deleted_at is not None:
+            raise HTTPException(status_code=422, detail="Invalid parent asset")
+        current_id = parent.parent_id
 
 
 @router.get("/sites")
@@ -95,9 +112,7 @@ def create_asset(
     if site is None or not site.active:
         raise HTTPException(status_code=422, detail="Invalid site")
     if payload.parent_id is not None:
-        parent = db.get(Asset, payload.parent_id)
-        if parent is None or parent.site_id != payload.site_id or parent.deleted_at is not None:
-            raise HTTPException(status_code=422, detail="Invalid parent asset")
+        validate_parent(db, payload.site_id, payload.parent_id)
     asset = Asset(
         site_id=payload.site_id,
         parent_id=payload.parent_id,
@@ -166,11 +181,12 @@ def update_asset(
     before = asset_payload(asset)
     if payload.name is not None:
         asset.name = payload.name
-    if payload.parent_id is not None:
-        parent = db.get(Asset, payload.parent_id)
-        if parent is None or parent.site_id != asset.site_id or parent.id == asset.id:
-            raise HTTPException(status_code=422, detail="Invalid parent asset")
-        asset.parent_id = payload.parent_id
+    if "parent_id" in payload.model_fields_set:
+        if payload.parent_id is None:
+            asset.parent_id = None
+        else:
+            validate_parent(db, asset.site_id, payload.parent_id, asset.id)
+            asset.parent_id = payload.parent_id
     if payload.qualification_due_at is not None:
         asset.qualification_due_at = payload.qualification_due_at
     if payload.calibration_valid_until is not None:
@@ -234,9 +250,7 @@ def asset_qr(
     if asset is None or asset.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Asset not found")
     authorize(context, "asset.read", asset.site_id, asset.domain)
-    image = qrcode.make(
-        f"QSERVE:ASSET:{asset.id}:{asset.code}", image_factory=qrcode.image.pure.PyPNGImage
-    )
+    image = qrcode.make(f"QSERVE:ASSET:{asset.id}:{asset.code}")
     buffer = io.BytesIO()
     image.save(buffer)
     return Response(

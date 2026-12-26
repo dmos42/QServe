@@ -44,7 +44,12 @@ def record_audit(
     site_id: UUID | None = None,
     details: dict[str, Any] | None = None,
 ) -> AuditEvent:
-    chain = db.scalar(select(AuditChain).where(AuditChain.id == 1).with_for_update())
+    chain = db.scalar(
+        select(AuditChain)
+        .where(AuditChain.id == 1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if chain is None:
         chain = AuditChain(id=1, last_hash=ZERO_HASH, last_event_id=None)
         db.add(chain)

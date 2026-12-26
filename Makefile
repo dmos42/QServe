@@ -24,6 +24,9 @@ test-frontend:
 	npm --prefix frontend run build
 	npm --prefix frontend audit --audit-level=moderate
 
+test-acceptance-differential:
+	cd frontend && $(BACKEND_ENV)/bin/python tests/differential/run.py
+
 test-e2e:
 	PYTHON_BIN=$(BACKEND_ENV)/bin/python npm --prefix frontend run test:e2e
 
@@ -46,6 +49,6 @@ verify-backup:
 	@test -n "$(ID)" || { echo "Set ID to the backup UUID"; exit 1; }
 	cd backend && UV_PROJECT_ENVIRONMENT=$(BACKEND_ENV) uv run --frozen python -m app.cli verify --id "$(ID)"
 
-test: test-backend lint-backend audit-backend test-frontend
+test: test-backend lint-backend audit-backend test-frontend test-acceptance-differential
 
 ci: test test-e2e

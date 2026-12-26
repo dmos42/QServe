@@ -52,6 +52,7 @@ def user_has_permission(
     site_id: UUID | None = None,
     domain: str | None = None,
     at: datetime | None = None,
+    allow_shared_global: bool = False,
 ) -> bool:
     current = at or utcnow()
     for assignment in user.roles:
@@ -66,7 +67,8 @@ def user_has_permission(
         if not granted:
             continue
         if assignment.site_id is not None and assignment.site_id != site_id:
-            continue
+            if not (allow_shared_global and site_id is None):
+                continue
         if assignment.domain is not None and assignment.domain != domain:
             continue
         return True
@@ -93,6 +95,9 @@ def authorize(
     site_id: UUID | None = None,
     domain: str | None = None,
     at: datetime | None = None,
+    allow_shared_global: bool = False,
 ) -> None:
-    if not user_has_permission(context.user, permission, site_id, domain, at):
+    if not user_has_permission(
+        context.user, permission, site_id, domain, at, allow_shared_global
+    ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")

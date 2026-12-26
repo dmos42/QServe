@@ -1,0 +1,77 @@
+{
+  "valid": [
+    { "operator": "between", "min": 18, "max": 25 },
+    { "operator": "contains", "value": "OK" },
+    { "operator": "eq", "value": "OK" },
+    { "operator": "neq", "value": null },
+    { "operator": "gt", "value": 2 },
+    { "operator": "gte", "value": 2 },
+    { "operator": "lt", "value": 2 },
+    { "operator": "lte", "value": 2 },
+    { "expression": "value >= 1 and value <= 3" }
+  ],
+  "invalid": [
+    {},
+    { "min": 1, "max": 2 },
+    { "operator": "unknown", "value": 1 },
+    { "operator": "between", "min": 25, "max": 18 },
+    { "operator": "between", "min": "18", "max": 25 },
+    { "operator": "between", "min": 18 },
+    { "operator": "between", "min": 18, "max": 25, "value": 20 },
+    { "operator": "contains", "value": 1 },
+    { "operator": "contains", "value": "OK", "min": 0 },
+    { "operator": "eq" },
+    { "operator": "eq", "value": 1, "min": 0 },
+    { "operator": "gt", "value": "2" },
+    { "operator": "gte", "value": true },
+    { "expression": "value > 0", "operator": "eq", "value": 1 },
+    { "expression": 1 }
+  ],
+  "evaluation": [
+    {
+      "rule": { "operator": "eq", "value": [1, { "x": true }] },
+      "value": [1, { "x": true }],
+      "expected": "conformant"
+    },
+    {
+      "rule": { "operator": "eq", "value": [1] },
+      "value": [true],
+      "expected": "non_conformant"
+    },
+    {
+      "rule": { "operator": "neq", "value": { "a": 1, "b": [2] } },
+      "value": { "b": [2], "a": 1 },
+      "expected": "non_conformant"
+    },
+    {
+      "rule": { "operator": "eq", "value": { "a": 1, "b": [2] } },
+      "value": { "b": [2], "a": 1 },
+      "expected": "conformant"
+    },
+    {
+      "rule": { "operator": "eq", "value": 1 },
+      "value": true,
+      "expected": "non_conformant"
+    },
+    {
+      "rule": { "operator": "neq", "value": 1 },
+      "value": true,
+      "expected": "conformant"
+    },
+    {
+      "rule": { "expression": "value" },
+      "value": [],
+      "expected": "non_conformant"
+    },
+    {
+      "rule": { "expression": "value" },
+      "value": [0],
+      "expected": "conformant"
+    },
+    {
+      "rule": { "expression": "value" },
+      "value": {},
+      "expected": "non_conformant"
+    }
+  ]
+}

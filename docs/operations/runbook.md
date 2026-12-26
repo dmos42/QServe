@@ -1,6 +1,6 @@
 # Runbook d'exploitation privé QServe
 
-- Version : 0.4
+- Version : 0.5
 - Date : 26 décembre 2026
 - Statut : à qualifier et approuver par la DSI/AQ avant production
 
@@ -30,7 +30,7 @@ docker compose --env-file .env --profile setup up --build bootstrap
 docker compose --env-file .env up -d --build api frontend proxy
 ```
 
-Le bootstrap est idempotent et utilise `QSERVE_BOOTSTRAP_ADMIN_USERNAME`. Il ne crée plus le schéma : la migration Alembic doit avoir réussi. Changer ensuite le mot de passe initial selon la procédure DSI et révoquer les accès de bootstrap inutiles. Le secret bootstrap ne doit pas rester actif sur les workers.
+Le bootstrap est idempotent et utilise `QSERVE_BOOTSTRAP_ADMIN_USERNAME`. Il ne crée plus le schéma : la migration Alembic `0001` à `0009_concurrency_hardening` doit avoir réussi. `auto_create_tables` vaut `false` par défaut et Compose le force à `false` ; ne pas contourner les migrations. La migration `0009` refuse les tâches dupliquées et impose leur remédiation contrôlée avant de poser la contrainte d'unicité. Changer ensuite le mot de passe initial selon la procédure DSI et révoquer les accès de bootstrap inutiles. Le secret bootstrap ne doit pas rester actif sur les workers.
 
 Contrôle loopback avec le certificat interne :
 
@@ -62,6 +62,22 @@ Le mode maintenance bloque les écritures, sauf login/refresh, backup/archive et
 5. Vérifier l'archive avec `python -m app.cli verify --id <UUID>` dans un conteneur jetable correctement configuré.
 6. Copier l'archive vers le stockage interne séparé/immuable approuvé et enregistrer l'empreinte. Une copie sur le même volume n'est pas une protection contre la perte du volume.
 7. Remettre `QSERVE_MAINTENANCE_MODE=false`, recréer l'API et vérifier les écritures.
+
+**Les archives ZIP sont signées, mais ne sont pas chiffrées.** Leur confidentialité dépend du stockage privé/immuable, du TLS, du RBAC, de la gestion des clés et des procédures d'accès. Les entrées ZIP chiffrées sont refusées ; si un chiffrement supplémentaire est exigé, il doit être fourni et qualifié par la plateforme de stockage approuvée, pas supposé à partir de la signature.
+
+Limites par défaut, à faire approuver avec l'analyse de menace et l'espace disque :
+
+| Contrôle | Valeur par défaut |
+|---|---|
+| Corps JSON API | 1 Mio (`QSERVE_MAX_JSON_BYTES=1048576`), compté sur les octets ASGI y compris chunked |
+| Upload multipart | 25 Mio (`QSERVE_MAX_UPLOAD_BYTES=26214400`) ; proxy global `25m` |
+| Archive compressée | 5 Gio (`QSERVE_MAX_BACKUP_BYTES=5368709120`) ; location proxy de restauration `5g`, timeout 300 s |
+| Expansion ZIP | `min(10 Gio, max(256 Mio, taille_archive × 4))` avec `QSERVE_MAX_BACKUP_EXPANDED_BYTES=10737418240` et `QSERVE_MAX_BACKUP_EXPANSION_RATIO=4.0` |
+| Entrées et métadonnées | 100 000 entrées maximum, manifeste 50 Mio, signature 64 Kio |
+| Lecture décompressée | Fragments de 1 Mio maximum ; octets réels comptés pendant lecture du manifeste, hash et extraction |
+| Actions sensibles authentifiées | 60/fenêtre par défaut (`QSERVE_RATE_LIMIT_SENSITIVE=60`) |
+
+Sont également refusés : chemins absolus ou traversants, liens/fichiers spéciaux, entrées dupliquées, manifeste non signé, hash ou ensemble de fichiers divergent. Augmenter ces limites sans revue du proxy, les timeouts, l'espace disque, la mémoire et le RTO est interdit. Les valeurs ne sont pas des objectifs de capacité H-MAX.
 
 Pour un backup CLI entièrement hors ligne, laisser `db` disponible puis exécuter :
 
@@ -107,4 +123,7 @@ Surveiller health live/ready, connexions PostgreSQL, locks, espace volumes, éch
 - Les pages par offset ne constituent pas un snapshot : en cas d'écritures concurrentes, actualiser la liste ou utiliser l'export contrôlé pour une extraction figée. Surveiller les temps de réponse des offsets profonds et la volumétrie réelle.
 - Le grant et le package hors ligne ont une durée configurable, 168 heures par défaut. À expiration ou révocation, le serveur refuse la synchronisation et le client refuse les nouvelles mutations locales. Ne pas réduire cette durée sans analyser l'usage terrain et les fuseaux.
 - Les receipts idempotents sont limités au couple utilisateur/appareil ayant créé le batch. Une autre identité recevant la même clé et le même payload obtient 403, sans receipt ni identifiant de ressource.
+- La recherche globale est plafonnée à 100 résultats par type d'entité et 200 résultats retournés ; elle n'est pas entièrement paginée. Le listing des imports accessibles peut devoir parcourir plusieurs pages de 200 batchs. Surveiller ces parcours et ne pas les présenter comme une pagination infinie.
+- Les données brutes sont affichées par pages de 100, avec un maximum de 100 000 enregistrements et un upload de 25 Mio. Chaque page revérifie le SHA-256 et rescanne le fichier depuis le début : c'est volontairement conservateur pour l'intégrité, mais potentiellement coûteux. Toute optimisation par index/curseur doit conserver les mêmes preuves de hash, de scope et de pagination.
+- Les exports CSV/XLSX neutralisent les formules, y compris espaces initiaux, tabulation/CR/LF, NUL et variantes full-width, avec un préfixe apostrophe sur la valeur originale. Suivre les familles de risques [OWASP CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection) : aucune sanitisation n'est universelle. Qualifier l'ouverture et le réenregistrement dans les tableurs cibles en vérifiant que le préfixe ne supprime pas les données métier.
 - Sur un appareil partagé, imposer la déconnexion entre opérateurs. Elle efface le coffre et les données locales de l'utilisateur sortant ainsi que son espace React, tout en préservant les coffres des autres utilisateurs. Cela ne remplace ni le chiffrement MDM ni l'effacement à distance en cas de perte.

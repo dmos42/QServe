@@ -13,6 +13,7 @@ from app.routers.common import get_protocol
 from app.routers.protocols import deviation_payload
 from app.schemas import DeviationCreate, DeviationReview
 from app.services.execution import create_deviation
+from app.services.rate_limit import authenticated_rate_limit
 from app.services.signatures import create_signature, signature_payload
 
 router = APIRouter(prefix="/api/deviations", tags=["deviations"])
@@ -50,6 +51,7 @@ def review_deviation(
     payload: DeviationReview,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     deviation = db.get(Deviation, deviation_id)
     if deviation is None:
@@ -64,6 +66,7 @@ def review_deviation(
     deviation.rejection_reason = payload.reason if target == DeviationStatus.REJECTED else None
     deviation.approved_by = context.user.id if target == DeviationStatus.APPROVED else None
     deviation.approved_at = utcnow() if target == DeviationStatus.APPROVED else None
+    deviation.version += 1
     db.flush()
     signature = create_signature(
         db,

@@ -1,6 +1,6 @@
 # Formation, changements, revalidation et limites
 
-- Version : 0.4
+- Version : 0.5
 - Date : 26 décembre 2026
 - Statut : procédures à approuver et à rendre applicables dans le QMS
 
@@ -29,10 +29,12 @@ Revalider tout ou partie du système après changement majeur, défaut de donné
 | SSO OIDC/SAML/LDAP | Non implémenté ; login/mot de passe local et MFA TOTP disponibles | Décision DSI/AQ, provisionnement/révocation et contrôles compensatoires avant généralisation. |
 | Row-level security PostgreSQL | Non implémentée ; scopes applicatifs appliqués en SQL | Tests d'isolation, revue des rôles DB et moins de privilèges ; décision sur une défense en profondeur supplémentaire. |
 | Loggers propriétaires | Seuls les mappings CSV/JSON/XML documentés et testés sont couverts | Spécification par modèle, unités, fuseau, intégrité et validation métrologie. |
-| PDF/A et archives | PDF/A-3B généré, mais politique de conservation et incorporation des bruts non décidée | Validation archives/AQ par marché et durée applicable. |
+| PDF/A et archives | PDF/A-3B généré, mais politique de conservation et incorporation des bruts non décidée ; ZIP signés non chiffrés | Validation archives/AQ par marché, stockage privé/immuable, TLS/RBAC/gestion de clés et durée applicable. |
+| Recherche et données brutes | Recherche globale plafonnée à 100/type et 200 résultats ; chaque page de brut rehash/rescanne le fichier | Supervision des volumes, pagination globale et optimisation par index/curseur seulement avec preuves d'intégrité équivalentes. |
+| UX et accessibilité | Certains formulaires restent visibles hors rôle ; audit WCAG complet non réalisé | Autorisation serveur conservée, revue UX par rôle, clavier/screen reader/zoom 400 % et tests utilisateurs. |
 | Backup planifié | Supprimé du Compose pour éviter une copie à chaud incohérente | Fenêtre de maintenance contrôlée ; automatisation future par changement validé. |
 | Docker et Android | Compose non exécuté dans le sandbox ; APK release non signé produit par la CI, sans test device | Qualification infrastructure/appareils cibles et signature contrôlée de l'artefact. |
-| Performance | Preuve sur 4 CPU et worker unique seulement | Seuils approuvés, multi-worker, soak, réseau dégradé et supervision. |
+| Performance | Ancien run sur 4 CPU et worker unique, antérieur à la revue finale | Rejouer sur le commit candidat, seuils approuvés, multi-worker, soak, réseau dégradé et supervision. |
 | IA | Mistral 5 Flash utilisé seulement comme aide au développement | Revue humaine ; aucun appel IA dans le runtime de production. |
 
 ## 5. Fin de vie

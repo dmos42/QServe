@@ -11,6 +11,7 @@ from app.models import (
     ProtocolStatus,
     Signature,
 )
+from app.services.concurrency import lock_protocol
 from app.services.notifications import notify_protocol_status
 from app.services.workflow_tasks import assert_stage_tasks, create_tasks_for_stage
 
@@ -60,6 +61,7 @@ def change_status(
     context: AuthContext,
     reason: str | None = None,
 ) -> None:
+    protocol = lock_protocol(db, protocol.id)
     current = ProtocolStatus(protocol.status)
     snapshot = protocol.workflow_snapshot or {}
     if snapshot:
@@ -89,8 +91,7 @@ def change_status(
     ):
         raise HTTPException(status_code=422, detail="A reason is required")
     protocol.status = target
-    if target == ProtocolStatus.REJECTED:
-        protocol.version += 1
+    protocol.version += 1
     if target == ProtocolStatus.IN_PROGRESS and protocol.started_at is None:
         from app.models import utcnow
 

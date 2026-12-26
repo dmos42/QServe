@@ -36,6 +36,7 @@ from app.schemas import (
 )
 from app.security import as_utc
 from app.services.execution import create_result, latest_result, result_payload
+from app.services.rate_limit import authenticated_rate_limit
 from app.services.scopes import permission_scope, requested_scope
 from app.services.signatures import create_signature, signature_payload
 from app.services.signing import get_signing_service
@@ -150,6 +151,13 @@ def create_protocol(
     authorize(context, "protocol.create", asset.site_id, asset.domain)
     if template.site_id not in {None, asset.site_id} or template.domain != asset.domain:
         raise HTTPException(status_code=422, detail="Template and asset scope mismatch")
+    authorize(
+        context,
+        "template.read",
+        template.site_id,
+        template.domain,
+        allow_shared_global=True,
+    )
     workflow = db.get(WorkflowDefinition, payload.workflow_id) if payload.workflow_id else None
     if payload.workflow_id and workflow is None:
         raise HTTPException(status_code=404, detail="Workflow not found")
@@ -158,6 +166,13 @@ def create_protocol(
             raise HTTPException(status_code=409, detail="Workflow is not effective")
         if workflow.site_id not in {None, asset.site_id} or workflow.domain != asset.domain:
             raise HTTPException(status_code=422, detail="Workflow and asset scope mismatch")
+        authorize(
+            context,
+            "workflow.read",
+            workflow.site_id,
+            workflow.domain,
+            allow_shared_global=True,
+        )
     snapshot = deepcopy(workflow.definition) if workflow is not None else None
     content = deepcopy(template.content)
     protocol = Protocol(
@@ -225,6 +240,7 @@ def change_protocol_status(
     payload: ProtocolStatusChange,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     protocol = get_protocol(db, protocol_id)
     authorize(context, "protocol.read", protocol.site_id, protocol.domain)

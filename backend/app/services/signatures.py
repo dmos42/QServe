@@ -12,6 +12,7 @@ from app.models import (
     Deviation,
     DocumentTemplate,
     Protocol,
+    ProtocolResult,
     Report,
     Signature,
     WorkflowDefinition,
@@ -44,18 +45,25 @@ PERMISSIONS: dict[tuple[str, str], str] = {
 }
 
 
+def locked_record(db: Session, model: Any, entity_id: UUID, for_update: bool = True) -> Any:
+    statement = select(model).where(model.id == entity_id)
+    if for_update:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
+    return db.scalar(statement)
+
+
 def entity_record(
-    db: Session, entity_type: str, entity_id: UUID
+    db: Session, entity_type: str, entity_id: UUID, for_update: bool = False
 ) -> tuple[Any, int, str, UUID | None, UUID | None, str | None]:
     entity: Any
     if entity_type == "template":
-        entity = db.get(DocumentTemplate, entity_id)
+        entity = locked_record(db, DocumentTemplate, entity_id, for_update)
         if entity is None:
             raise HTTPException(status_code=404, detail="Template not found")
         record_hash = hash_value({"content_hash": entity.content_hash, "version": entity.version})
         return entity, entity.version, record_hash, entity.site_id, entity.created_by, entity.domain
     if entity_type == "protocol":
-        entity = db.get(Protocol, entity_id)
+        entity = locked_record(db, Protocol, entity_id, for_update)
         if entity is None:
             raise HTTPException(status_code=404, detail="Protocol not found")
         record_hash = hash_value(
@@ -68,7 +76,7 @@ def entity_record(
         )
         return entity, entity.version, record_hash, entity.site_id, entity.created_by, entity.domain
     if entity_type == "workflow":
-        entity = db.get(WorkflowDefinition, entity_id)
+        entity = locked_record(db, WorkflowDefinition, entity_id, for_update)
         if entity is None:
             raise HTTPException(status_code=404, detail="Workflow not found")
         record_hash = hash_value(
@@ -80,7 +88,7 @@ def entity_record(
         )
         return entity, entity.version, record_hash, entity.site_id, entity.created_by, entity.domain
     if entity_type == "task":
-        entity = db.get(WorkflowTask, entity_id)
+        entity = locked_record(db, WorkflowTask, entity_id, for_update)
         if entity is None:
             raise HTTPException(status_code=404, detail="Workflow task not found")
         protocol = db.get(Protocol, entity.protocol_id)
@@ -101,8 +109,25 @@ def entity_record(
             entity.created_by,
             protocol.domain,
         )
+    if entity_type == "result":
+        entity = locked_record(db, ProtocolResult, entity_id, for_update)
+        if entity is None:
+            raise HTTPException(status_code=404, detail="Result not found")
+        protocol = db.get(Protocol, entity.protocol_id)
+        assert protocol is not None
+        record_hash = hash_value(
+            {"result_id": str(entity.id), "version": entity.version, "value": entity.value}
+        )
+        return (
+            entity,
+            entity.version,
+            record_hash,
+            protocol.site_id,
+            entity.created_by,
+            protocol.domain,
+        )
     if entity_type == "deviation":
-        entity = db.get(Deviation, entity_id)
+        entity = locked_record(db, Deviation, entity_id, for_update)
         if entity is None:
             raise HTTPException(status_code=404, detail="Deviation not found")
         protocol = db.get(Protocol, entity.protocol_id)
@@ -113,6 +138,11 @@ def entity_record(
                 "impact": entity.impact,
                 "justification": entity.justification,
                 "step_key": entity.step_key,
+                "status": entity.status,
+                "external_reference": entity.external_reference,
+                "rejection_reason": entity.rejection_reason,
+                "approved_by": str(entity.approved_by) if entity.approved_by else None,
+                "approved_at": entity.approved_at.isoformat() if entity.approved_at else None,
                 "version": entity.version,
             }
         )
@@ -125,7 +155,7 @@ def entity_record(
             protocol.domain,
         )
     if entity_type == "report":
-        entity = db.get(Report, entity_id)
+        entity = locked_record(db, Report, entity_id, for_update)
         if entity is None:
             raise HTTPException(status_code=404, detail="Report not found")
         protocol = db.get(Protocol, entity.protocol_id)
@@ -153,10 +183,6 @@ def create_signature(
     result_record: Any | None = None,
     mfa_code: str | None = None,
 ) -> Signature:
-    if not verify_password(context.user.password_hash, password):
-        raise HTTPException(status_code=401, detail="Re-authentication failed")
-    if mfa_required(context.user, reauth_method) and not verify_mfa(context.user, mfa_code):
-        raise HTTPException(status_code=401, detail="MFA re-authentication failed")
     permission = PERMISSIONS.get((entity_type, meaning))
     if permission is None:
         raise HTTPException(status_code=422, detail="Unsupported signature meaning")
@@ -166,7 +192,9 @@ def create_signature(
     if entity_type == "result":
         if result_record is None:
             raise HTTPException(status_code=422, detail="Result record is required")
-        entity = result_record
+        entity = locked_record(db, ProtocolResult, entity_id)
+        if entity is None:
+            raise HTTPException(status_code=404, detail="Result not found")
         entity_version = entity.version
         record_hash = hash_value(
             {"result_id": str(entity.id), "version": entity.version, "value": entity.value}
@@ -174,17 +202,25 @@ def create_signature(
         protocol = db.get(Protocol, entity.protocol_id)
         assert protocol is not None
         site_id, domain, creator_id = protocol.site_id, protocol.domain, entity.created_by
-        if meaning == "verification" and creator_id == context.user.id:
-            raise HTTPException(status_code=403, detail="Second operator must be different")
-        if meaning == "time_review" and entity.time_quality != "untrusted":
-            raise HTTPException(status_code=422, detail="Result time is already trusted")
     else:
         entity, entity_version, record_hash, site_id, creator_id, domain = entity_record(
-            db, entity_type, entity_id
+            db, entity_type, entity_id, for_update=True
         )
     authorize(context, permission, site_id, domain)
     if meaning in {"approval", "effective"} and creator_id == context.user.id:
         raise HTTPException(status_code=403, detail="Creator cannot approve this record")
+    if entity_type == "result" and meaning == "verification" and creator_id == context.user.id:
+        raise HTTPException(status_code=403, detail="Second operator must be different")
+    if (
+        entity_type == "result"
+        and meaning == "time_review"
+        and entity.time_quality != "untrusted"
+    ):
+        raise HTTPException(status_code=422, detail="Result time is already trusted")
+    if not verify_password(context.user.password_hash, password):
+        raise HTTPException(status_code=401, detail="Re-authentication failed")
+    if mfa_required(context.user, reauth_method) and not verify_mfa(context.user, mfa_code):
+        raise HTTPException(status_code=401, detail="MFA re-authentication failed")
     previous = db.scalar(
         select(Signature)
         .where(Signature.entity_type == entity_type, Signature.entity_id == str(entity_id))
@@ -268,21 +304,18 @@ def verify_signature(db: Session, signature: Signature) -> dict[str, Any]:
     detached_valid = signer.verify_value(
         {"manifest": signature.manifest, "hash": signature.hash}, signature.detached_signature
     )
-    current_valid: bool | None = None
-    if signature.entity_type in {"template", "protocol", "report", "workflow", "task"}:
-        try:
-            _, version, record_hash, _, _, _ = entity_record(
-                db, signature.entity_type, UUID(signature.entity_id)
-            )
-            current_valid = (
-                version == signature.entity_version and record_hash == signature.record_hash
-            )
-        except HTTPException:
-            current_valid = False
+    current_valid = False
+    try:
+        _, version, record_hash, _, _, _ = entity_record(
+            db, signature.entity_type, UUID(signature.entity_id)
+        )
+        current_valid = version == signature.entity_version and record_hash == signature.record_hash
+    except (HTTPException, ValueError):
+        current_valid = False
     return {
         "signature_id": str(signature.id),
         "manifest_valid": manifest_valid,
         "detached_valid": detached_valid,
         "current_record_signed": current_valid,
-        "valid": manifest_valid and detached_valid and current_valid is not False,
+        "valid": manifest_valid and detached_valid and current_valid,
     }

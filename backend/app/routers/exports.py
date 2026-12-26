@@ -16,9 +16,9 @@ from app.audit import record_audit
 from app.db import get_db
 from app.dependencies import AuthContext, authorize, authorize_any, get_auth_context
 from app.models import Asset, Protocol
-from app.routers.admin import spreadsheet_cell
 from app.routers.common import can
 from app.routers.operations import dashboard_data
+from app.services.spreadsheet import spreadsheet_cell
 
 router = APIRouter(prefix="/api/exports", tags=["exports"])
 

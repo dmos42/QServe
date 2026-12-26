@@ -9,10 +9,11 @@ import sqlite3
 import subprocess
 import tempfile
 import zipfile
+from collections.abc import Iterator
 from datetime import date, datetime
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import IO, Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -321,11 +322,47 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
         names = [info.filename for info in infos]
         if len(names) != len(set(names)):
             raise ValueError("Duplicate archive entries")
+        expanded_limit = min(
+            settings.max_backup_expanded_bytes,
+            max(
+                256 * 1024**2,
+                int(archive.stat().st_size * settings.max_backup_expansion_ratio),
+            ),
+        )
         if (
             len(infos) > 100_000
-            or sum(info.file_size for info in infos) > settings.max_backup_bytes * 10
+            or sum(info.file_size for info in infos) > expanded_limit
         ):
             raise ValueError("Archive exceeds safety limits")
+        expanded_bytes = 0
+
+        def chunks(stream: IO[bytes]) -> Iterator[bytes]:
+            nonlocal expanded_bytes
+            while chunk := stream.read(1024 * 1024):
+                expanded_bytes += len(chunk)
+                if expanded_bytes > expanded_limit:
+                    raise ValueError("Archive expansion exceeds safety limits")
+                yield chunk
+
+        def read_entry(name: str, maximum: int) -> bytes:
+            nonlocal expanded_bytes
+            info = source.getinfo(name)
+            if info.file_size > maximum:
+                raise ValueError("Backup manifest entry is too large")
+            content = bytearray()
+            with source.open(info) as stream:
+                while len(content) <= maximum:
+                    chunk = stream.read(min(1024 * 1024, maximum + 1 - len(content)))
+                    if not chunk:
+                        break
+                    content.extend(chunk)
+                    expanded_bytes += len(chunk)
+                    if expanded_bytes > expanded_limit:
+                        raise ValueError("Archive expansion exceeds safety limits")
+            if len(content) > maximum:
+                raise ValueError("Backup manifest entry is too large")
+            return bytes(content)
+
         for info in infos:
             safe_archive_name(info.filename)
             file_type = info.external_attr >> 16 & 0o170000
@@ -334,8 +371,8 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
             if info.flag_bits & 0x1:
                 raise ValueError("Encrypted archives are forbidden")
         try:
-            manifest = json.loads(source.read("manifest.json"))
-            signature = source.read("manifest.signature").decode("ascii")
+            manifest = json.loads(read_entry("manifest.json", 50 * 1024**2))
+            signature = read_entry("manifest.signature", 64 * 1024).decode("ascii")
         except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("Invalid backup manifest") from exc
         if not isinstance(manifest, dict) or manifest.get("format") != "qserve-backup-1":
@@ -358,7 +395,7 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
                 raise ValueError("Backup file size mismatch")
             digest = hashlib.sha256()
             with source.open(info) as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                for chunk in chunks(stream):
                     digest.update(chunk)
             if digest.hexdigest() != metadata["sha256"]:
                 raise ValueError("Backup file hash mismatch")
@@ -370,6 +407,7 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
         if not isinstance(database_file, str) or database_file not in files:
             raise ValueError("Invalid database file manifest")
         safe_archive_name(database_file)
+        expanded_bytes = 0
         for info in infos:
             target = destination.joinpath(*safe_archive_name(info.filename).parts)
             if info.is_dir():
@@ -377,7 +415,8 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with source.open(info) as stream, target.open("xb") as output:
-                shutil.copyfileobj(stream, output)
+                for chunk in chunks(stream):
+                    output.write(chunk)
                 output.flush()
                 os.fsync(output.fileno())
     return manifest

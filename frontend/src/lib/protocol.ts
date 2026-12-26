@@ -1,6 +1,6 @@
 import type { JsonValue, LocalResult, ProtocolStep, SignedPackage, SyncEvent, SyncReceipt } from '../types';
 import { ApiError, OfflineError, packageRequest, syncRequest, uploadAttachmentRequest } from './api';
-import { evaluateAcceptance, validateExpression } from './acceptance';
+import { evaluateAcceptance, validateAcceptanceRule } from './acceptance';
 import { canonicalDate, chainHash, sha256Hex, syncEventBody, ZERO_HASH } from './canonical';
 import { publicKeyId, verifySignedPayload } from './crypto';
 import type { AttachmentRecord, OutboxRecord, QServeDatabase } from './db';
@@ -32,7 +32,7 @@ function assertPackage(session: SessionManager, signed: SignedPackage, protocolI
   for (const step of signed.payload.protocol.content.steps) {
     if (keys.has(step.key) || !step.labels.fr || !step.labels.en) throw new Error('Invalid protocol step');
     keys.add(step.key);
-    if (step.acceptance?.expression) validateExpression(step.acceptance.expression);
+    if (step.acceptance) validateAcceptanceRule(step.acceptance);
   }
 }
 

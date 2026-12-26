@@ -32,6 +32,7 @@ def require_maintenance() -> None:
 def create_backup_route(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     authorize(context, "backup.admin")
     require_maintenance()
@@ -42,6 +43,7 @@ def create_backup_route(
 def create_archive_route(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     authorize(context, "archive.admin")
     require_maintenance()
@@ -128,7 +130,7 @@ async def restore_backup_route(
                 storage_uri=None,
                 size_bytes=size,
                 status="failed",
-                details={"reason": reason, "error": str(exc)[:500]},
+                details={"reason": reason, "error": type(exc).__name__},
                 created_by=context.user.id,
             )
             db.add(failed)

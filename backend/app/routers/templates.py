@@ -13,6 +13,7 @@ from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import DocumentTemplate, TemplateStatus, utcnow
 from app.schemas import TemplateCreate, TemplateStatusChange, template_payload
 from app.services.acceptance import validate_template_content
+from app.services.rate_limit import authenticated_rate_limit
 from app.services.scopes import permission_scope
 from app.services.signatures import create_signature, signature_payload
 
@@ -51,7 +52,13 @@ def list_templates(
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
     statement = select(DocumentTemplate).where(
-        permission_scope(context, "template.read", DocumentTemplate.site_id, DocumentTemplate.domain)
+        permission_scope(
+            context,
+            "template.read",
+            DocumentTemplate.site_id,
+            DocumentTemplate.domain,
+            allow_shared_global=True,
+        )
     )
     if site_id is not None:
         statement = statement.where(
@@ -72,7 +79,10 @@ def create_template(
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize(context, "template.create", payload.site_id, payload.domain)
-    validate_template_content(payload.content)
+    try:
+        validate_template_content(payload.content)
+    except (ValueError, SyntaxError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     content = deepcopy(payload.content)
     template = DocumentTemplate(
         code=payload.code.upper(),
@@ -107,7 +117,13 @@ def get_template_route(
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     template = get_template(db, template_id)
-    authorize(context, "template.read", template.site_id, template.domain)
+    authorize(
+        context,
+        "template.read",
+        template.site_id,
+        template.domain,
+        allow_shared_global=True,
+    )
     return template_payload(template)
 
 
@@ -122,7 +138,10 @@ def create_template_version(
     authorize(context, "template.create", previous.site_id, previous.domain)
     if payload.code.upper() != previous.code:
         raise HTTPException(status_code=422, detail="Template code cannot change")
-    validate_template_content(payload.content)
+    try:
+        validate_template_content(payload.content)
+    except (ValueError, SyntaxError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     version = (
         db.scalar(
             select(DocumentTemplate.version)
@@ -167,6 +186,7 @@ def change_template_status(
     payload: TemplateStatusChange,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     template = get_template(db, template_id)
     current = TemplateStatus(template.status)

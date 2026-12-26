@@ -17,10 +17,12 @@ from app.dependencies import (
     get_auth_context,
     user_has_permission,
 )
-from app.models import User, WorkflowDefinition, WorkflowTask, utcnow
+from app.models import Protocol, User, WorkflowDefinition, WorkflowTask, utcnow
 from app.routers.common import can, get_protocol
 from app.schemas import TaskComplete, TaskDelegate, WorkflowCreate, WorkflowStatusChange
 from app.security import user_can_authenticate
+from app.services.concurrency import lock_workflow_task
+from app.services.rate_limit import authenticated_rate_limit
 from app.services.scopes import permission_scope
 from app.services.signatures import create_signature, signature_payload
 from app.services.workflow_tasks import (
@@ -59,7 +61,13 @@ def list_workflows(
 ) -> list[dict[str, Any]]:
     authorize_any(context, "workflow.read")
     statement = select(WorkflowDefinition).where(
-        permission_scope(context, "workflow.read", WorkflowDefinition.site_id, WorkflowDefinition.domain)
+        permission_scope(
+            context,
+            "workflow.read",
+            WorkflowDefinition.site_id,
+            WorkflowDefinition.domain,
+            allow_shared_global=True,
+        )
     )
     if site_id is not None:
         statement = statement.where(
@@ -126,7 +134,13 @@ def get_workflow(
     workflow = db.get(WorkflowDefinition, workflow_id)
     if workflow is None:
         raise HTTPException(status_code=404, detail="Workflow not found")
-    authorize(context, "workflow.read", workflow.site_id, workflow.domain)
+    authorize(
+        context,
+        "workflow.read",
+        workflow.site_id,
+        workflow.domain,
+        allow_shared_global=True,
+    )
     return workflow_payload(workflow)
 
 
@@ -136,6 +150,7 @@ def change_workflow_status(
     payload: WorkflowStatusChange,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     workflow = db.get(WorkflowDefinition, workflow_id)
     if workflow is None:
@@ -216,18 +231,49 @@ def change_workflow_status(
 
 @router.get("/tasks")
 def list_tasks(
-    protocol_id: UUID,
+    protocol_id: UUID | None = None,
+    include_completed: bool = False,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
-    protocol = get_protocol(db, protocol_id)
-    authorize(context, "protocol.read", protocol.site_id, protocol.domain)
-    tasks = db.scalars(
-        select(WorkflowTask)
-        .where(WorkflowTask.protocol_id == protocol.id)
-        .order_by(WorkflowTask.stage, WorkflowTask.position, WorkflowTask.created_at)
+    if protocol_id is not None:
+        protocol = get_protocol(db, protocol_id)
+        authorize(context, "protocol.read", protocol.site_id, protocol.domain)
+        tasks = db.scalars(
+            select(WorkflowTask)
+            .where(WorkflowTask.protocol_id == protocol.id)
+            .order_by(WorkflowTask.stage, WorkflowTask.position, WorkflowTask.created_at)
+        ).all()
+        return [
+            {**task_payload(task), "protocol_code": protocol.code}
+            for task in tasks
+        ]
+    authorize_any(context, "task.complete")
+    filters = [
+        WorkflowTask.assignee_id == context.user.id,
+        permission_scope(context, "task.complete", Protocol.site_id, Protocol.domain),
+    ]
+    if not include_completed:
+        filters.append(WorkflowTask.status == "pending")
+    rows = db.execute(
+        select(WorkflowTask, Protocol.code)
+        .join(Protocol, WorkflowTask.protocol_id == Protocol.id)
+        .where(*filters)
+        .order_by(
+            WorkflowTask.due_at.is_(None),
+            WorkflowTask.due_at,
+            WorkflowTask.created_at,
+            WorkflowTask.id,
+        )
+        .offset(offset)
+        .limit(limit)
     ).all()
-    return [task_payload(task) for task in tasks]
+    return [
+        {**task_payload(task), "protocol_code": protocol_code}
+        for task, protocol_code in rows
+    ]
 
 
 @router.post("/tasks/{task_id}/complete")
@@ -236,10 +282,9 @@ def complete_task(
     payload: TaskComplete,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
-    task = db.get(WorkflowTask, task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Workflow task not found")
+    task = lock_workflow_task(db, task_id)
     protocol = task_protocol(db, task)
     authorize(context, "task.complete", protocol.site_id, protocol.domain)
     if task.assignee_id != context.user.id and not can(
@@ -292,10 +337,9 @@ def delegate_task(
     payload: TaskDelegate,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
-    task = db.get(WorkflowTask, task_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail="Workflow task not found")
+    task = lock_workflow_task(db, task_id)
     protocol = task_protocol(db, task)
     authorize(context, "task.delegate", protocol.site_id, protocol.domain)
     if task.assignee_id != context.user.id and not can(

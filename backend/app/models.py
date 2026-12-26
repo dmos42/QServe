@@ -285,7 +285,16 @@ class ProtocolResult(Base):
 
 class WorkflowTask(Base):
     __tablename__ = "workflow_tasks"
-    __table_args__ = (Index("ix_workflow_task_protocol_stage", "protocol_id", "stage", "status"),)
+    __table_args__ = (
+        Index("ix_workflow_task_protocol_stage", "protocol_id", "stage", "status"),
+        UniqueConstraint(
+            "protocol_id",
+            "stage",
+            "step_key",
+            "assignee_id",
+            name="uq_workflow_task_assignee",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     protocol_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("protocols.id"), index=True)

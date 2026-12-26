@@ -9,6 +9,7 @@ from app.db import get_db
 from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import Deviation, Protocol, ProtocolResult, Signature
 from app.schemas import SignatureCreate
+from app.services.rate_limit import authenticated_rate_limit
 from app.services.signatures import (
     create_signature,
     entity_record,
@@ -46,6 +47,7 @@ def sign_record(
     payload: SignatureCreate,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     result = None
     if payload.entity_type == "result":
@@ -75,15 +77,13 @@ def list_signatures(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
+    _, _, _, site_id, _, domain = entity_record(db, entity_type, entity_id)
+    authorize(context, "audit.read", site_id, domain)
     signatures = db.scalars(
         select(Signature)
         .where(Signature.entity_type == entity_type, Signature.entity_id == str(entity_id))
         .order_by(Signature.signed_at)
     ).all()
-    if not signatures:
-        return []
-    site_id, domain = signature_scope(db, signatures[0])
-    authorize(context, "audit.read", site_id, domain)
     return [signature_payload(item) for item in signatures]
 
 

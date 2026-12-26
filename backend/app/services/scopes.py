@@ -26,6 +26,7 @@ def permission_scope(
     permission: str,
     site_column: Any,
     domain_column: Any,
+    allow_shared_global: bool = False,
 ) -> ColumnElement[bool]:
     conditions: list[ColumnElement[bool]] = []
     now = utcnow()
@@ -41,7 +42,11 @@ def permission_scope(
         if not granted:
             continue
         site_condition = (
-            true() if assignment.site_id is None else site_column == assignment.site_id
+            true()
+            if assignment.site_id is None
+            else or_(site_column == assignment.site_id, site_column.is_(None))
+            if allow_shared_global
+            else site_column == assignment.site_id
         )
         domain_condition = (
             true() if assignment.domain is None else domain_column == assignment.domain

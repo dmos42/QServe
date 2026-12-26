@@ -63,7 +63,7 @@ def test_complete_report_and_inspection_dossier(env: Environment) -> None:
     deviation_id = deviation.json()["id"]
     review = env.client.post(
         f"/api/deviations/{deviation_id}/review",
-        json={"target": "approved", "reason": "Impact assessed and accepted", "password": PASSWORD},
+        json={"target": "approved", "reason": "=2+2", "password": PASSWORD},
         headers=env.headers("approver"),
     )
     assert review.status_code == 200, review.text
@@ -132,6 +132,10 @@ def test_complete_report_and_inspection_dossier(env: Environment) -> None:
             assert hashlib.sha256(archive.read(name)).hexdigest() == expected_hash
         assert "report/report.pdf" in archive.namelist()
         assert "audit/audit.json" in archive.namelist()
+        audit_csv = archive.read("audit/audit.csv").decode("utf-8-sig")
+        assert "'=2+2" in audit_csv
+        audit_json = json.loads(archive.read("audit/audit.json"))
+        assert any(item["reason"] == "=2+2" for item in audit_json)
         assert any(name.startswith("originals/") for name in archive.namelist())
 
 

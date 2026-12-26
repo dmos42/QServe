@@ -132,6 +132,19 @@ def apply_event(
         result_input.base_version = event.base_version
         result = create_result(db, protocol, result_input, context, request_id)
         return {"entity_type": "result", "server_id": str(result.id)}
+    status_input: ProtocolStatusChange | None = None
+    if event.entity_type == "protocol":
+        status_input = ProtocolStatusChange.model_validate(event.payload)
+        if status_input.target not in {
+            ProtocolStatus.IN_PROGRESS,
+            ProtocolStatus.SUSPENDED,
+            ProtocolStatus.RESULTS_REVIEW,
+        }:
+            raise SyncFailure(
+                403,
+                "offline_approval_forbidden",
+                "Approvals require an online signature",
+            )
     if event.base_version != protocol.version:
         raise VersionConflict(protocol.id, protocol.version)
     if event.entity_type == "deviation":
@@ -143,15 +156,7 @@ def apply_event(
         deviation = create_deviation(db, protocol, deviation_input, context, request_id)
         return {"entity_type": "deviation", "server_id": str(deviation.id)}
     if event.entity_type == "protocol":
-        status_input = ProtocolStatusChange.model_validate(event.payload)
-        if status_input.target not in {
-            ProtocolStatus.IN_PROGRESS,
-            ProtocolStatus.SUSPENDED,
-            ProtocolStatus.RESULTS_REVIEW,
-        }:
-            raise SyncFailure(
-                403, "offline_approval_forbidden", "Approvals require an online signature"
-            )
+        assert status_input is not None
         if status_input.target == ProtocolStatus.IN_PROGRESS:
             assert_instruments_valid(db, protocol)
         if status_input.target == ProtocolStatus.RESULTS_REVIEW:
@@ -265,6 +270,7 @@ def synchronize(
                     DeviceChain.device_id == payload.device_id,
                 )
                 .with_for_update()
+                .execution_options(populate_existing=True)
             )
             if chain is None:
                 chain = DeviceChain(

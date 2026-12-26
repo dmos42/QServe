@@ -3,6 +3,7 @@ import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser'
 import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 
 interface ScannerProps {
+  opener: HTMLElement | null;
   hint: string;
   errorLabel: string;
   closeLabel: string;
@@ -10,13 +11,47 @@ interface ScannerProps {
   onClose: () => void;
 }
 
-export default function Scanner({ hint, errorLabel, closeLabel, onScan, onClose }: ScannerProps) {
+export default function Scanner({ opener, hint, errorLabel, closeLabel, onScan, onClose }: ScannerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLElement | null>(opener);
   const controlsRef = useRef<IScannerControls | null>(null);
   const callbacks = useRef({ onScan, onClose });
   const [manual, setManual] = useState('');
   const [error, setError] = useState('');
   callbacks.current = { onScan, onClose };
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex]:not([tabindex="-1"])'));
+    focusable()[0]?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        callbacks.current.onClose();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!first || !last) return;
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      if (openerRef.current?.isConnected) openerRef.current.focus();
+    };
+  }, []);
 
   useEffect(() => {
     const hints = new Map<DecodeHintType, unknown>();
@@ -43,7 +78,7 @@ export default function Scanner({ hint, errorLabel, closeLabel, onScan, onClose 
     };
   }, [errorLabel]);
 
-  return <div className="scanner" role="dialog" aria-modal="true" aria-label={hint}>
+  return <div ref={dialogRef} className="scanner" role="dialog" aria-modal="true" aria-label={hint}>
     <video ref={videoRef} muted playsInline aria-label={hint} />
     <p>{hint}</p>
     {error && <p className="error" role="alert">{error}</p>}
