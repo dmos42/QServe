@@ -1,10 +1,11 @@
 import base64
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import event, select
 
 from app.db import engine
-from app.models import AuthSession, OfflineGrant
+from app.models import AuthSession, OfflineGrant, Site
 from app.routers import auth as auth_router
 from app.services.signing import get_signing_service
 from tests.conftest import PASSWORD, Environment
@@ -121,6 +122,69 @@ def test_offline_grant_tamper_is_detected(env: Environment) -> None:
     assert not get_signing_service().verify_value(payload, grant["signature"])
     invalid_signature = base64.b64encode(b"0" * 64).decode()
     assert not get_signing_service().verify_value(grant["payload"], invalid_signature)
+
+
+def test_site_listing_is_limited_to_active_user_scopes(env: Environment) -> None:
+    other_site = Site(code="LYON", name="Lyon")
+    env.db.add(other_site)
+    env.db.commit()
+
+    response = env.client.get("/api/sites", headers=env.headers("author"))
+
+    assert response.status_code == 200, response.text
+    assert [site["code"] for site in response.json()] == ["PARIS"]
+    admin_response = env.client.get("/api/sites", headers=env.headers("admin"))
+    assert admin_response.status_code == 200, admin_response.text
+    assert {site["code"] for site in admin_response.json()} == {"PARIS", "LYON"}
+
+
+def test_asset_children_respect_domain_scope(env: Environment) -> None:
+    env.users["author"].roles[0].domain = "equipment"
+    env.db.commit()
+    parent_response = env.client.post(
+        "/api/assets",
+        json={
+            "site_id": str(env.site.id),
+            "asset_type": "equipment",
+            "code": "PARENT",
+            "name": "Parent",
+            "domain": "equipment",
+            "attributes": {},
+        },
+        headers=env.headers("admin"),
+    )
+    assert parent_response.status_code == 201, parent_response.text
+    parent = parent_response.json()
+    for code, domain in (("CHILD-EQ", "equipment"), ("CHILD-UTIL", "utilities")):
+        response = env.client.post(
+            "/api/assets",
+            json={
+                "site_id": str(env.site.id),
+                "parent_id": parent["id"],
+                "asset_type": "instrument",
+                "code": code,
+                "name": code,
+                "domain": domain,
+                "attributes": {},
+            },
+            headers=env.headers("admin"),
+        )
+        assert response.status_code == 201, response.text
+
+    response = env.client.get(f"/api/assets/{parent['id']}", headers=env.headers("author"))
+
+    assert response.status_code == 200, response.text
+    assert [child["code"] for child in response.json()["children"]] == ["CHILD-EQ"]
+
+
+def test_expired_site_assignment_hides_site(env: Environment) -> None:
+    env.users["author"].roles[0].expires_at = datetime.now(UTC) - timedelta(minutes=1)
+    env.db.commit()
+
+    response = env.client.get("/api/sites", headers=env.headers("author"))
+
+    assert response.status_code == 200, response.text
+    assert response.json() == []
 
 
 def test_role_scope_is_enforced(env: Environment) -> None:

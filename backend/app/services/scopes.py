@@ -9,6 +9,18 @@ from app.models import utcnow
 from app.security import as_utc
 
 
+def accessible_site_scope(context: AuthContext, site_column: Any) -> ColumnElement[bool]:
+    conditions: list[ColumnElement[bool]] = []
+    now = utcnow()
+    for assignment in context.user.roles:
+        if assignment.expires_at is not None and as_utc(assignment.expires_at) <= now:
+            continue
+        conditions.append(
+            true() if assignment.site_id is None else site_column == assignment.site_id
+        )
+    return or_(*conditions) if conditions else false()
+
+
 def permission_scope(
     context: AuthContext,
     permission: str,

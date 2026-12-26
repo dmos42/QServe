@@ -14,7 +14,7 @@ from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import Asset, Site, utcnow
 from app.routers.common import can
 from app.schemas import AssetCreate, AssetUpdate, SiteCreate, asset_payload
-from app.services.scopes import permission_scope, requested_scope
+from app.services.scopes import accessible_site_scope, permission_scope, requested_scope
 
 router = APIRouter(prefix="/api", tags=["assets"])
 
@@ -23,7 +23,11 @@ router = APIRouter(prefix="/api", tags=["assets"])
 def list_sites(
     db: Session = Depends(get_db), context: AuthContext = Depends(get_auth_context)
 ) -> list[dict[str, Any]]:
-    sites = db.scalars(select(Site).where(Site.active.is_(True)).order_by(Site.name)).all()
+    sites = db.scalars(
+        select(Site)
+        .where(Site.active.is_(True), accessible_site_scope(context, Site.id))
+        .order_by(Site.name)
+    ).all()
     return [{"id": str(site.id), "code": site.code, "name": site.name} for site in sites]
 
 
@@ -135,7 +139,13 @@ def get_asset(
     result["children"] = [
         asset_payload(child)
         for child in db.scalars(
-            select(Asset).where(Asset.parent_id == asset.id, Asset.deleted_at.is_(None))
+            select(Asset)
+            .where(
+                Asset.parent_id == asset.id,
+                Asset.deleted_at.is_(None),
+                permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
+            )
+            .order_by(Asset.code)
         )
     ]
     return result
