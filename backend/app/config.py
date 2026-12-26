@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     mfa_encryption_key: SecretStr | None = None
     mfa_encryption_key_file: Path | None = None
     mfa_issuer: str = "QServe"
-    bootstrap_admin_username: str = "admin"
+    bootstrap_admin_username: str = Field(default="admin", min_length=1, max_length=120)
     bootstrap_admin_password: SecretStr | None = None
     smtp_host: str | None = None
     smtp_port: int = 25

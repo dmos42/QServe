@@ -2,7 +2,8 @@ import os
 
 from sqlalchemy import select
 
-from app.db import Base, SessionLocal, engine
+from app.config import get_settings
+from app.db import SessionLocal
 from app.models import Role, Site, User, UserRole
 from app.security import hash_password
 
@@ -93,7 +94,9 @@ ROLE_PERMISSIONS = {
 
 
 def bootstrap() -> None:
-    Base.metadata.create_all(engine)
+    username = get_settings().bootstrap_admin_username.strip().lower()
+    if not username:
+        raise RuntimeError("QSERVE_BOOTSTRAP_ADMIN_USERNAME must not be empty")
     with SessionLocal() as db:
         if db.scalar(select(Role.id).limit(1)) is None:
             for name, permissions in ROLE_PERMISSIONS.items():
@@ -103,13 +106,13 @@ def bootstrap() -> None:
             site = Site(code="DEFAULT", name="Default site")
             db.add(site)
         db.flush()
-        admin = db.scalar(select(User).where(User.username == "admin"))
+        admin = db.scalar(select(User).where(User.username == username))
         if admin is None:
             password = os.environ.get("QSERVE_BOOTSTRAP_ADMIN_PASSWORD")
             if not password:
                 raise RuntimeError("QSERVE_BOOTSTRAP_ADMIN_PASSWORD is required")
             admin = User(
-                username="admin",
+                username=username,
                 email=os.environ.get("QSERVE_BOOTSTRAP_ADMIN_EMAIL"),
                 display_name="Administrator",
                 password_hash=hash_password(password),
