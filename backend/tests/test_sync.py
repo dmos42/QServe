@@ -33,6 +33,27 @@ def test_sync_accepts_once_and_replays_receipt(env: Environment) -> None:
     assert len(env.db.scalars(select(SyncBatch)).all()) == 1
 
 
+def test_sync_receipt_replay_is_scoped_to_user_and_device(env: Environment) -> None:
+    protocol, _ = create_running_protocol(env)
+    download_package(env, protocol["id"])
+    first = SyncFactory(env)
+    event = first.event(
+        protocol["id"], "result", {"step_key": "temperature", "value": 20, "is_complete": True}
+    )
+    key = str(uuid4())
+    accepted = first.send([event], key)
+    assert accepted.status_code == 200, accepted.text
+    env.login("second", device_id=first.device_id)
+    other = SyncFactory(env, "second")
+    other.device_id = first.device_id
+
+    replay = other.send([event], key)
+
+    assert replay.status_code == 403, replay.text
+    assert "receipt_signature" not in replay.json()
+    assert len(env.db.scalars(select(ProtocolResult)).all()) == 1
+
+
 def test_sync_rejects_tampered_hash_without_partial_write(env: Environment) -> None:
     protocol, _ = create_running_protocol(env)
     download_package(env, protocol["id"])

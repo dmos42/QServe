@@ -12,7 +12,7 @@ L'analyse utilise l'usage prévu H-MAX et les dommages possibles sur le patient,
 |---|---|---|
 | Résultat hors critère accepté | Critères typés, expressions restreintes, double opérateur | `test_acceptance.py`, `test_workflow.py` ; revue métiers des modèles réels. |
 | Instrument expiré utilisé | Politique du modèle et blocage/dérogation tracée | `test_expired_instrument_blocks_execution` ; PQ terrain avec instruments réels. |
-| Écrasement lors de synchronisation | Hash, version, idempotence, receipt et conflit | `test_sync.py`, E2E offline Chromium/Firefox/WebKit ; soak multi-jours et appareils cible restants. |
+| Écrasement lors de synchronisation | Hash, version, idempotence limitée à l'utilisateur/appareil, receipt et conflit | `test_sync.py` dont `test_sync_receipt_replay_is_scoped_to_user_and_device`, E2E offline Chromium/Firefox/WebKit ; soak multi-jours et appareils cible restants. |
 | Grant ou package révoqué réutilisé | Dernier grant/package obligatoire, expiration et révocation vérifiées à la synchronisation, mutations locales bloquées | `test_multi_day_offline_access_enforces_grant_and_package_expiry`, tests de révocation sans repli et `protocol.test.ts` ; effacement à distance impossible. |
 | Fuite sur appareil partagé | Coffres chiffrés par utilisateur/appareil, effacement à la déconnexion et espace React réinitialisé | `session.test.ts`, `db.test.ts` et E2E poste partagé ; MDM et procédure de perte restent requis. |
 | Pagination incomplète ou filtre RBAC appliqué trop tard | Scope SQL avant `offset`/`limit`, ordre stable, pages bornées et chargement progressif dédupliqué | `test_pagination.py`, `pagination.test.ts` et E2E au-delà de 100 éléments ; volumétrie réelle à confirmer. |

@@ -214,6 +214,10 @@ def synchronize(
         select(SyncBatch).where(SyncBatch.idempotency_key == payload.idempotency_key)
     )
     if existing is not None:
+        if existing.user_id != context.user.id or existing.device_id != payload.device_id:
+            raise HTTPException(
+                status_code=403, detail="Idempotency key belongs to another user or device"
+            )
         if existing.payload_hash != payload_hash:
             raise HTTPException(
                 status_code=409, detail="Idempotency key reused with different payload"

@@ -39,10 +39,10 @@ Une approche CSA peut réduire la documentation des configurations de modèles/w
 
 ## 3. Preuves de développement disponibles
 
-- Backend : 77 tests collectés ; 75 passent et 2 tests PostgreSQL sont ignorés dans le sandbox sans base jetable. La CI exécute l'ensemble avec un vrai service PostgreSQL. Ruff et mypy passent.
+- Backend : 78 tests collectés ; 76 passent et 2 tests PostgreSQL sont ignorés dans le sandbox sans base jetable. La CI exécute l'ensemble avec un vrai service PostgreSQL. Ruff et mypy passent.
 - Frontend : 30 tests Vitest passent, ainsi que le typecheck TypeScript, le build PWA et `npm audit` sans vulnérabilité au niveau modéré.
 - E2E réel : 13 tests Playwright passent — Chromium, Firefox et WebKit hors ligne, smoke, pagination et poste partagé, plus Chromium mobile responsive.
-- Hors ligne : expiration contrôlée à 167 h puis à 168 h, expiration distincte du package, refus de repli sur un ancien grant/package révoqué, blocage des nouvelles mutations expirées, isolation de deux coffres sur un appareil et effacement de l'espace React à la déconnexion.
+- Hors ligne : expiration contrôlée à 167 h puis à 168 h, expiration distincte du package, refus de repli sur un ancien grant/package révoqué et de replay idempotent inter-utilisateurs, blocage des nouvelles mutations expirées, isolation de deux coffres sur un appareil et effacement de l'espace React à la déconnexion.
 - Hors ligne E2E : rechargement PWA, déverrouillage, exécution, synchronisation, conflit/correction jusqu'à version serveur 3, interruption/réessai de pièce jointe et SHA-256 final.
 - RBAC et volumes : les listings de sites et les enfants d'assets respectent les scopes ; les quatre listes applicatives filtrent en SQL avant `offset`/`limit` et permettent d’atteindre les enregistrements au-delà de 500 sans changer le format tableau de l'API.
 - Charge jetable PostgreSQL : 4 sites, 120 utilisateurs, 2 000 assets, 2 000 protocoles ; dernier run 2 802 requêtes, 0 échec, p95 agrégée environ 3,0 s, maximum 6,668 s sur 4 CPU, worker unique. Ce run n'est pas une qualification de l'infrastructure de production.
