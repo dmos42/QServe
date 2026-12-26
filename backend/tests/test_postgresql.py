@@ -11,8 +11,8 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, insert, select, update
-from sqlalchemy.engine import Engine
+from sqlalchemy import create_engine, insert, select, text, update
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -65,18 +65,38 @@ pytestmark = pytest.mark.skipif(
 def postgresql() -> Iterator[Engine]:
     assert DATABASE_URL is not None
     backend = Path(__file__).resolve().parents[1]
-    environment = os.environ.copy()
-    environment["QSERVE_DATABASE_URL"] = DATABASE_URL
-    subprocess.run(
-        [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"],
-        cwd=backend,
-        env=environment,
-        check=True,
-        capture_output=True,
-    )
-    engine = create_engine(DATABASE_URL, pool_size=20, max_overflow=10)
-    yield engine
-    engine.dispose()
+    admin_engine = create_engine(DATABASE_URL, isolation_level="AUTOCOMMIT")
+    database = f"qserve_{uuid4().hex[:12]}"
+    url = make_url(DATABASE_URL).set(database=database)
+    engine: Engine | None = None
+    created = False
+    try:
+        with admin_engine.connect() as connection:
+            connection.execute(text(f'CREATE DATABASE "{database}"'))
+        created = True
+        environment = os.environ.copy()
+        environment["QSERVE_DATABASE_URL"] = url.render_as_string(hide_password=False)
+        environment["QSERVE_AUTO_CREATE_TABLES"] = "false"
+        completed = subprocess.run(
+            [sys.executable, "-m", "alembic", "-c", "alembic.ini", "upgrade", "head"],
+            cwd=backend,
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"Alembic upgrade failed\n{completed.stdout}\n{completed.stderr}"
+            )
+        engine = create_engine(url, pool_size=20, max_overflow=10)
+        yield engine
+    finally:
+        if engine is not None:
+            engine.dispose()
+        if created:
+            with admin_engine.connect() as connection:
+                connection.execute(text(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)'))
+        admin_engine.dispose()
 
 
 def test_postgresql_migrations_and_immutable_audit(postgresql: Engine) -> None:

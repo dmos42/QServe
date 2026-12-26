@@ -239,9 +239,9 @@ test('dashboard filters are applied as timezone-aware ISO periods', async ({ pag
   await uiLogin(page, 'admin');
   let dashboardUrl = '';
   await page.route('**/api/dashboard?*', async (route) => {
-    dashboardUrl = route.request().url();
     const response = await route.fetch();
     await route.fulfill({ response });
+    dashboardUrl = route.request().url();
   });
   await page.getByRole('button', { name: 'Operations', exact: true }).click();
   const panel = page.locator('.panel').filter({ hasText: 'H-MAX dashboard' });
