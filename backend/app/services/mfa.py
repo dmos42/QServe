@@ -43,7 +43,9 @@ def new_secret() -> str:
 
 
 def provisioning_uri(user: User, secret: str) -> str:
-    return pyotp.TOTP(secret).provisioning_uri(name=user.username, issuer_name=get_settings().mfa_issuer)
+    return pyotp.TOTP(secret).provisioning_uri(
+        name=user.username, issuer_name=get_settings().mfa_issuer
+    )
 
 
 def recovery_hash(user: User, code: str) -> str:
@@ -78,4 +80,7 @@ def mfa_required(user: User, reauth_method: str = "password") -> bool:
 
 
 def mfa_state(user: User) -> dict[str, Any]:
-    return {"enabled": user.mfa_enabled, "recovery_codes_remaining": len(user.mfa_recovery_hashes or [])}
+    return {
+        "enabled": user.mfa_enabled,
+        "recovery_codes_remaining": len(user.mfa_recovery_hashes or []),
+    }

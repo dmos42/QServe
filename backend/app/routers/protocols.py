@@ -22,6 +22,7 @@ from app.models import (
     QualificationStatus,
     Report,
     TemplateStatus,
+    WorkflowDefinition,
     utcnow,
 )
 from app.routers.common import add_months, can, get_protocol
@@ -38,6 +39,7 @@ from app.services.execution import create_result, latest_result, result_payload
 from app.services.signatures import create_signature, signature_payload
 from app.services.signing import get_signing_service
 from app.services.workflow import change_status
+from app.services.workflow_tasks import create_tasks_for_stage
 
 router = APIRouter(prefix="/api/protocols", tags=["protocols"])
 
@@ -146,11 +148,23 @@ def create_protocol(
     authorize(context, "protocol.create", asset.site_id, asset.domain)
     if template.site_id not in {None, asset.site_id} or template.domain != asset.domain:
         raise HTTPException(status_code=422, detail="Template and asset scope mismatch")
+    workflow = db.get(WorkflowDefinition, payload.workflow_id) if payload.workflow_id else None
+    if payload.workflow_id and workflow is None:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    if workflow is not None:
+        if workflow.status != "effective":
+            raise HTTPException(status_code=409, detail="Workflow is not effective")
+        if workflow.site_id not in {None, asset.site_id} or workflow.domain != asset.domain:
+            raise HTTPException(status_code=422, detail="Workflow and asset scope mismatch")
+    snapshot = deepcopy(workflow.definition) if workflow is not None else None
     content = deepcopy(template.content)
     protocol = Protocol(
         code=payload.code or f"QS-{uuid4().hex[:12].upper()}",
         template_id=template.id,
         template_version=template.version,
+        workflow_id=workflow.id if workflow is not None else None,
+        workflow_snapshot=snapshot,
+        workflow_hash=hash_value(snapshot) if snapshot is not None else None,
         asset_id=asset.id,
         site_id=asset.site_id,
         domain=asset.domain,
@@ -162,6 +176,11 @@ def create_protocol(
     )
     db.add(protocol)
     db.flush()
+    if snapshot is not None:
+        try:
+            create_tasks_for_stage(db, protocol, protocol.status, context)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     record_audit(
         db,
         "protocol.created",
@@ -235,7 +254,9 @@ def change_protocol_status(
             raise HTTPException(status_code=409, detail="Report is required")
         from app.services.reports import approve_and_finalize_report
 
-        report_signature = approve_and_finalize_report(db, report, context, payload.password or "", payload.mfa_code)
+        report_signature = approve_and_finalize_report(
+            db, report, context, payload.password or "", payload.mfa_code
+        )
     change_status(db, protocol, payload.target, context, payload.reason)
     protocol_signature = None
     if payload.target == ProtocolStatus.APPROVED:
@@ -319,7 +340,9 @@ def create_offline_package(
     if device_id != context.session.device_id:
         raise HTTPException(status_code=403, detail="Device does not match authenticated session")
     if context.user.mfa_enabled:
-        raise HTTPException(status_code=403, detail="Offline execution requires a validated MFA offline enrollment")
+        raise HTTPException(
+            status_code=403, detail="Offline execution requires a validated MFA offline enrollment"
+        )
     if ProtocolStatus(protocol.status) not in {
         ProtocolStatus.APPROVED,
         ProtocolStatus.IN_PROGRESS,

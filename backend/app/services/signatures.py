@@ -8,7 +8,16 @@ from sqlalchemy.orm import Session
 from app.audit import ZERO_HASH, record_audit
 from app.canonical import chain_hash, hash_value
 from app.dependencies import AuthContext, authorize
-from app.models import Deviation, DocumentTemplate, Protocol, Report, Signature, utcnow
+from app.models import (
+    Deviation,
+    DocumentTemplate,
+    Protocol,
+    Report,
+    Signature,
+    WorkflowDefinition,
+    WorkflowTask,
+    utcnow,
+)
 from app.security import verify_password
 from app.services.mfa import mfa_required, verify_mfa
 from app.services.signing import get_signing_service
@@ -28,6 +37,10 @@ PERMISSIONS: dict[tuple[str, str], str] = {
     ("report", "approval"): "quality.report.approve",
     ("result", "verification"): "protocol.execute",
     ("result", "time_review"): "quality.time.review",
+    ("workflow", "approval"): "quality.workflow.approve",
+    ("workflow", "effective"): "quality.workflow.effective",
+    ("workflow", "retirement"): "quality.workflow.retire",
+    ("task", "completion"): "task.complete",
 }
 
 
@@ -45,8 +58,49 @@ def entity_record(
         entity = db.get(Protocol, entity_id)
         if entity is None:
             raise HTTPException(status_code=404, detail="Protocol not found")
-        record_hash = hash_value({"content_hash": entity.content_hash, "version": entity.version})
+        record_hash = hash_value(
+            {
+                "content_hash": entity.content_hash,
+                "version": entity.version,
+                "status": entity.status,
+                "workflow_hash": entity.workflow_hash,
+            }
+        )
         return entity, entity.version, record_hash, entity.site_id, entity.created_by, entity.domain
+    if entity_type == "workflow":
+        entity = db.get(WorkflowDefinition, entity_id)
+        if entity is None:
+            raise HTTPException(status_code=404, detail="Workflow not found")
+        record_hash = hash_value(
+            {
+                "content_hash": entity.content_hash,
+                "version": entity.version,
+                "status": entity.status,
+            }
+        )
+        return entity, entity.version, record_hash, entity.site_id, entity.created_by, entity.domain
+    if entity_type == "task":
+        entity = db.get(WorkflowTask, entity_id)
+        if entity is None:
+            raise HTTPException(status_code=404, detail="Workflow task not found")
+        protocol = db.get(Protocol, entity.protocol_id)
+        assert protocol is not None
+        record_hash = hash_value(
+            {
+                "task_id": str(entity.id),
+                "version": entity.version,
+                "status": entity.status,
+                "assignee_id": str(entity.assignee_id),
+            }
+        )
+        return (
+            entity,
+            entity.version,
+            record_hash,
+            protocol.site_id,
+            entity.created_by,
+            protocol.domain,
+        )
     if entity_type == "deviation":
         entity = db.get(Deviation, entity_id)
         if entity is None:
@@ -215,7 +269,7 @@ def verify_signature(db: Session, signature: Signature) -> dict[str, Any]:
         {"manifest": signature.manifest, "hash": signature.hash}, signature.detached_signature
     )
     current_valid: bool | None = None
-    if signature.entity_type in {"template", "protocol", "report"}:
+    if signature.entity_type in {"template", "protocol", "report", "workflow", "task"}:
         try:
             _, version, record_hash, _, _, _ = entity_record(
                 db, signature.entity_type, UUID(signature.entity_id)

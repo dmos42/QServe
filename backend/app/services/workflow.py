@@ -12,6 +12,7 @@ from app.models import (
     Signature,
 )
 from app.services.notifications import notify_protocol_status
+from app.services.workflow_tasks import assert_stage_tasks, create_tasks_for_stage
 
 TRANSITIONS: dict[ProtocolStatus, set[ProtocolStatus]] = {
     ProtocolStatus.DRAFT: {ProtocolStatus.IN_REVIEW, ProtocolStatus.REJECTED},
@@ -60,11 +61,22 @@ def change_status(
     reason: str | None = None,
 ) -> None:
     current = ProtocolStatus(protocol.status)
-    if target not in TRANSITIONS[current]:
-        raise HTTPException(
-            status_code=409, detail=f"Transition {current.value} -> {target.value} forbidden"
-        )
-    authorize(context, PERMISSIONS[target], protocol.site_id, protocol.domain)
+    snapshot = protocol.workflow_snapshot or {}
+    if snapshot:
+        allowed = snapshot.get("transitions", {}).get(current.value, [])
+        if target.value not in allowed:
+            raise HTTPException(
+                status_code=409, detail=f"Transition {current.value} -> {target.value} forbidden"
+            )
+        permission = snapshot.get("permissions", {}).get(target.value, PERMISSIONS[target])
+    else:
+        if target not in TRANSITIONS[current]:
+            raise HTTPException(
+                status_code=409, detail=f"Transition {current.value} -> {target.value} forbidden"
+            )
+        permission = PERMISSIONS[target]
+    authorize(context, permission, protocol.site_id, protocol.domain)
+    assert_stage_tasks(db, protocol, current.value)
     if (
         target in {ProtocolStatus.APPROVED, ProtocolStatus.CLOSED}
         and protocol.created_by == context.user.id
@@ -89,6 +101,11 @@ def change_status(
         from app.models import utcnow
 
         protocol.closed_at = utcnow()
+    db.flush()
+    try:
+        create_tasks_for_stage(db, protocol, target.value, context)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     db.flush()
     notify_protocol_status(db, protocol, context.user.id)
 

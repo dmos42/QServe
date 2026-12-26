@@ -22,7 +22,11 @@ def download(env: Environment, item_id: str) -> bytes:
 def restore(env: Environment, content: bytes, sha256: str):
     return env.client.post(
         "/api/admin/restore",
-        data={"expected_sha256": sha256, "confirmation": "RESTORE", "reason": "Qualified disaster recovery test"},
+        data={
+            "expected_sha256": sha256,
+            "confirmation": "RESTORE",
+            "reason": "Qualified disaster recovery test",
+        },
         files={"file": ("backup.zip", content, "application/zip")},
         headers=env.headers("admin"),
     )
@@ -37,7 +41,9 @@ def test_signed_backup_and_end_of_life_archive(env: Environment) -> None:
     assert hashlib.sha256(content).hexdigest() == payload["sha256"]
     with zipfile.ZipFile(io.BytesIO(content)) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        assert get_signing_service().verify_value(manifest, archive.read("manifest.signature").decode())
+        assert get_signing_service().verify_value(
+            manifest, archive.read("manifest.signature").decode()
+        )
         assert "database.snapshot" in archive.namelist()
         for name, metadata in manifest["files"].items():
             assert hashlib.sha256(archive.read(name)).hexdigest() == metadata["sha256"]
@@ -53,7 +59,9 @@ def test_signed_backup_and_end_of_life_archive(env: Environment) -> None:
     assert {item["kind"] for item in listing.json()} >= {"backup", "archive"}
 
 
-def test_restore_rejects_manifest_tampering(env: Environment, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_restore_rejects_manifest_tampering(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
     create_asset(env, code="EQ-TAMPER")
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     content = download(env, created.json()["id"])
@@ -76,7 +84,9 @@ def test_restore_rejects_manifest_tampering(env: Environment, monkeypatch: pytes
     assert failed is not None
 
 
-def test_sqlite_restore_recovers_previous_value(env: Environment, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sqlite_restore_recovers_previous_value(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
     asset = create_asset(env, code="EQ-RESTORE")
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     assert created.status_code == 201, created.text

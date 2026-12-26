@@ -91,6 +91,7 @@ class TemplateStatusChange(InputModel):
 class ProtocolCreate(InputModel):
     template_id: UUID
     asset_id: UUID
+    workflow_id: UUID | None = None
     code: str | None = Field(default=None, max_length=120)
     requalification_months: int | None = Field(default=None, ge=1, le=120)
 
@@ -131,7 +132,7 @@ class DeviationReview(InputModel):
 
 
 class SignatureCreate(InputModel):
-    entity_type: str = Field(pattern="^(template|protocol|deviation|report|result)$")
+    entity_type: str = Field(pattern="^(template|protocol|deviation|report|result|workflow|task)$")
     entity_id: UUID
     meaning: str = Field(min_length=2, max_length=60)
     password: str = Field(min_length=1, max_length=128)
@@ -174,6 +175,31 @@ class SyncRequest(InputModel):
     idempotency_key: str = Field(min_length=8, max_length=120)
     device_id: str = Field(min_length=8, max_length=120)
     events: list[SyncEventInput] = Field(min_length=1, max_length=100)
+
+
+class WorkflowCreate(InputModel):
+    code: str = Field(min_length=1, max_length=100)
+    domain: str = Field(min_length=1, max_length=80)
+    site_id: UUID | None = None
+    definition: dict[str, Any]
+
+
+class WorkflowStatusChange(InputModel):
+    target: str = Field(pattern="^(draft|in_review|approved|effective|retired)$")
+    reason: str | None = Field(default=None, max_length=1000)
+    password: str | None = Field(default=None, max_length=128)
+    mfa_code: str | None = Field(default=None, max_length=64)
+
+
+class TaskComplete(InputModel):
+    reason: str | None = Field(default=None, max_length=2000)
+    password: str | None = Field(default=None, max_length=128)
+    mfa_code: str | None = Field(default=None, max_length=64)
+
+
+class TaskDelegate(InputModel):
+    assignee_id: UUID
+    reason: str = Field(min_length=3, max_length=2000)
 
 
 class ReportCreate(InputModel):
@@ -263,6 +289,9 @@ def protocol_payload(protocol: Protocol) -> dict[str, Any]:
         "code": protocol.code,
         "template_id": str(protocol.template_id),
         "template_version": protocol.template_version,
+        "workflow_id": str(protocol.workflow_id) if protocol.workflow_id else None,
+        "workflow_snapshot": protocol.workflow_snapshot,
+        "workflow_hash": protocol.workflow_hash,
         "asset_id": str(protocol.asset_id),
         "site_id": str(protocol.site_id),
         "domain": protocol.domain,

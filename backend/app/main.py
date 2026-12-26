@@ -26,6 +26,7 @@ from app.routers import (
     signatures,
     sync,
     templates,
+    workflows,
 )
 from app.services.execution import VersionConflict
 
@@ -106,6 +107,7 @@ app.include_router(attachments.router)
 app.include_router(imports.router)
 app.include_router(operations.router)
 app.include_router(templates.router)
+app.include_router(workflows.router)
 app.include_router(protocols.router)
 app.include_router(reports.router)
 app.include_router(sync.router)

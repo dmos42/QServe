@@ -13,9 +13,17 @@ def upgrade() -> None:
     if "mfa_secret" not in columns:
         op.add_column("users", sa.Column("mfa_secret", sa.Text(), nullable=True))
     if "mfa_enabled" not in columns:
-        op.add_column("users", sa.Column("mfa_enabled", sa.Boolean(), nullable=False, server_default=sa.false()))
+        op.add_column(
+            "users",
+            sa.Column("mfa_enabled", sa.Boolean(), nullable=False, server_default=sa.false()),
+        )
     if "mfa_recovery_hashes" not in columns:
-        op.add_column("users", sa.Column("mfa_recovery_hashes", sa.JSON(), nullable=False, server_default=sa.text("'[]'")))
+        op.add_column(
+            "users",
+            sa.Column(
+                "mfa_recovery_hashes", sa.JSON(), nullable=False, server_default=sa.text("'[]'")
+            ),
+        )
 
 
 def downgrade() -> None:

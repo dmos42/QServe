@@ -194,6 +194,25 @@ class DocumentTemplate(Base):
     )
 
 
+class WorkflowDefinition(Base):
+    __tablename__ = "workflow_definitions"
+    __table_args__ = (Index("ix_workflow_scope", "code", "version", "site_id"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    code: Mapped[str] = mapped_column(String(100), index=True)
+    version: Mapped[int] = mapped_column(default=1)
+    domain: Mapped[str] = mapped_column(String(80), index=True)
+    site_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="draft", index=True)
+    definition: Mapped[dict[str, Any]] = mapped_column(JSON)
+    content_hash: Mapped[str] = mapped_column(String(64))
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    effective_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    retired_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
+
+
 class Protocol(Base):
     __tablename__ = "protocols"
 
@@ -201,6 +220,11 @@ class Protocol(Base):
     code: Mapped[str] = mapped_column(String(120), unique=True, index=True)
     template_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("document_templates.id"))
     template_version: Mapped[int] = mapped_column()
+    workflow_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("workflow_definitions.id"), nullable=True
+    )
+    workflow_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    workflow_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     asset_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("assets.id"), index=True)
     site_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sites.id"), index=True)
     domain: Mapped[str] = mapped_column(String(80), index=True)
@@ -224,6 +248,7 @@ class Protocol(Base):
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
     template: Mapped[DocumentTemplate] = relationship()
+    workflow: Mapped[WorkflowDefinition | None] = relationship()
     asset: Mapped[Asset] = relationship()
     results: Mapped[list[ProtocolResult]] = relationship(back_populates="protocol")
     deviations: Mapped[list[Deviation]] = relationship(back_populates="protocol")
@@ -256,6 +281,32 @@ class ProtocolResult(Base):
     time_reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     protocol: Mapped[Protocol] = relationship(back_populates="results")
+
+
+class WorkflowTask(Base):
+    __tablename__ = "workflow_tasks"
+    __table_args__ = (Index("ix_workflow_task_protocol_stage", "protocol_id", "stage", "status"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    protocol_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("protocols.id"), index=True)
+    stage: Mapped[str] = mapped_column(String(40), index=True)
+    step_key: Mapped[str] = mapped_column(String(100))
+    position: Mapped[int] = mapped_column(default=0)
+    assignee_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    mode: Mapped[str] = mapped_column(String(20), default="parallel")
+    delegable: Mapped[bool] = mapped_column(default=True)
+    signature_required: Mapped[bool] = mapped_column(default=False)
+    definition: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    due_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completion_reason: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(default=1)
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, onupdate=utcnow)
+    protocol: Mapped[Protocol] = relationship()
+    assignee: Mapped[User] = relationship(foreign_keys=[assignee_id])
 
 
 class Attachment(Base):

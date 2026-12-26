@@ -265,7 +265,15 @@ def enroll_mfa(
     context.user.mfa_enabled = False
     context.user.mfa_recovery_hashes = []
     db.flush()
-    record_audit(db, "auth.mfa.enrollment_started", "user", context.user.id, context.user.id, request_id=context.request_id, device_id=context.session.device_id)
+    record_audit(
+        db,
+        "auth.mfa.enrollment_started",
+        "user",
+        context.user.id,
+        context.user.id,
+        request_id=context.request_id,
+        device_id=context.session.device_id,
+    )
     db.commit()
     response.headers["Cache-Control"] = "no-store"
     uri = provisioning_uri(context.user, secret)
@@ -273,7 +281,12 @@ def enroll_mfa(
     buffer = io.BytesIO()
     image.save(buffer)
     qr_code = base64.b64encode(buffer.getvalue()).decode()
-    return {"otpauth_url": uri, "manual_secret": secret, "qr_code_data_uri": f"data:image/png;base64,{qr_code}", "status": mfa_state(context.user)}
+    return {
+        "otpauth_url": uri,
+        "manual_secret": secret,
+        "qr_code_data_uri": f"data:image/png;base64,{qr_code}",
+        "status": mfa_state(context.user),
+    }
 
 
 @router.post("/mfa/enable")
@@ -290,11 +303,29 @@ def enable_mfa(
     context.user.mfa_enabled = True
     recovery_codes = issue_recovery_codes(context.user)
     now = utcnow()
-    for grant in db.scalars(select(OfflineGrant).where(OfflineGrant.user_id == context.user.id, OfflineGrant.revoked_at.is_(None))):
+    for grant in db.scalars(
+        select(OfflineGrant).where(
+            OfflineGrant.user_id == context.user.id, OfflineGrant.revoked_at.is_(None)
+        )
+    ):
         grant.revoked_at = now
-    for session in db.scalars(select(AuthSession).where(AuthSession.user_id == context.user.id, AuthSession.id != context.session.id, AuthSession.revoked_at.is_(None))):
+    for session in db.scalars(
+        select(AuthSession).where(
+            AuthSession.user_id == context.user.id,
+            AuthSession.id != context.session.id,
+            AuthSession.revoked_at.is_(None),
+        )
+    ):
         session.revoked_at = now
-    record_audit(db, "auth.mfa.enabled", "user", context.user.id, context.user.id, request_id=context.request_id, device_id=context.session.device_id)
+    record_audit(
+        db,
+        "auth.mfa.enabled",
+        "user",
+        context.user.id,
+        context.user.id,
+        request_id=context.request_id,
+        device_id=context.session.device_id,
+    )
     db.commit()
     response.headers["Cache-Control"] = "no-store"
     return {**mfa_state(context.user), "recovery_codes": recovery_codes}
@@ -308,14 +339,28 @@ def disable_mfa(
 ) -> dict[str, Any]:
     if not context.user.mfa_enabled:
         raise HTTPException(status_code=409, detail="MFA is not enabled")
-    if not verify_password(context.user.password_hash, payload.password) or not verify_mfa(context.user, payload.code):
+    if not verify_password(context.user.password_hash, payload.password) or not verify_mfa(
+        context.user, payload.code
+    ):
         raise HTTPException(status_code=401, detail="Re-authentication failed")
     context.user.mfa_enabled = False
     context.user.mfa_secret = None
     context.user.mfa_recovery_hashes = []
     now = utcnow()
-    for grant in db.scalars(select(OfflineGrant).where(OfflineGrant.user_id == context.user.id, OfflineGrant.revoked_at.is_(None))):
+    for grant in db.scalars(
+        select(OfflineGrant).where(
+            OfflineGrant.user_id == context.user.id, OfflineGrant.revoked_at.is_(None)
+        )
+    ):
         grant.revoked_at = now
-    record_audit(db, "auth.mfa.disabled", "user", context.user.id, context.user.id, request_id=context.request_id, device_id=context.session.device_id)
+    record_audit(
+        db,
+        "auth.mfa.disabled",
+        "user",
+        context.user.id,
+        context.user.id,
+        request_id=context.request_id,
+        device_id=context.session.device_id,
+    )
     db.commit()
     return mfa_state(context.user)
