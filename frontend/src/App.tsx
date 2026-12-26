@@ -442,7 +442,7 @@ export default function App() {
       <button className={tab === 'sync' ? 'active' : ''} onClick={() => setTab('sync')}>{t('sync')} <span className="count">{pendingCount}</span></button>
       <button className={tab === 'admin' ? 'active' : ''} onClick={() => setTab('admin')}>{t('administration')}</button>
     </nav>
-    <main className="content">
+    <main className="content" inert={busy} aria-busy={busy}>
       {error && <p className="error banner" role="alert">{error}</p>}
       {message && <p className="success banner" role="status">{message}</p>}
       {busy && <p className="muted" role="status">…</p>}
