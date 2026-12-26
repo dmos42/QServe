@@ -1,0 +1,218 @@
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+export interface RoleAssignment {
+  role: string;
+  permissions: string[];
+  site_id: string | null;
+  domain: string | null;
+  expires_at: string | null;
+}
+
+export interface User {
+  id: string;
+  username: string;
+  email?: string | null;
+  mfa_enabled?: boolean;
+  display_name: string;
+  language: 'fr' | 'en';
+  is_external: boolean;
+  expires_at: string | null;
+  roles: RoleAssignment[];
+}
+
+export interface PublicKey {
+  algorithm: 'Ed25519';
+  key_id: string;
+  value: string;
+}
+
+export interface OfflineGrant {
+  payload: {
+    grant_id: string;
+    user: User;
+    device_id: string;
+    offline_allowed?: boolean;
+    issued_at: string;
+    expires_at: string;
+    server_time: string;
+    key_id: string;
+  };
+  signature: string;
+}
+
+export interface LoginResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: 'bearer';
+  expires_in: number;
+  user: User;
+  offline_grant: OfflineGrant;
+  server_time: string;
+  public_key: PublicKey;
+}
+
+export interface Site {
+  id: string;
+  code: string;
+  name: string;
+}
+
+export interface Asset {
+  id: string;
+  site_id: string;
+  parent_id: string | null;
+  asset_type: string;
+  code: string;
+  name: string;
+  domain: string;
+  qualification_status: string;
+  qualification_due_at: string | null;
+  calibration_valid_until: string | null;
+  attributes: Record<string, JsonValue>;
+  version: number;
+  deleted_at?: string | null;
+}
+
+export interface AcceptanceRule {
+  operator?: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'between' | 'contains';
+  value?: JsonValue;
+  min?: number;
+  max?: number;
+  expression?: string;
+}
+
+export interface ProtocolStep {
+  key: string;
+  type: 'text' | 'number' | 'date' | 'boolean' | 'photo' | 'attachment' | 'table' | 'list';
+  labels: { fr: string; en: string };
+  acceptance?: AcceptanceRule;
+  requires_second_operator?: boolean;
+}
+
+export interface Protocol {
+  id: string;
+  code: string;
+  template_id: string;
+  template_version: number;
+  asset_id: string;
+  site_id: string;
+  domain: string;
+  status: string;
+  version: number;
+  content: { steps: ProtocolStep[]; instrument_policy?: 'block' | 'warning' };
+  content_hash: string;
+  created_by: string;
+  current_step: number;
+  requalification_months: number | null;
+  suspension_reason?: string | null;
+  time_review_required?: boolean;
+  started_at?: string | null;
+  closed_at?: string | null;
+}
+
+export interface Template {
+  id: string;
+  code: string;
+  version: number;
+  domain: string;
+  status: string;
+  content: { steps: ProtocolStep[] };
+  content_hash: string;
+}
+
+export interface OfflinePackagePayload {
+  package_id: string;
+  user_id: string;
+  device_id: string;
+  protocol: Protocol;
+  template: Template;
+  asset: Asset;
+  instruments: Asset[];
+  issued_at: string;
+  expires_at: string;
+  server_time: string;
+  key_id: string;
+}
+
+export interface SignedPackage {
+  payload: OfflinePackagePayload;
+  signature: string;
+  public_key: PublicKey;
+}
+
+export interface SyncEvent {
+  id: string;
+  entity_type: 'result' | 'deviation' | 'protocol';
+  entity_id: string;
+  base_version: number;
+  payload: Record<string, JsonValue>;
+  device_time: string;
+  previous_client_hash: string;
+  client_hash: string;
+}
+
+export interface SyncReceipt {
+  batch_id: string;
+  status: 'accepted' | 'conflict' | 'rejected';
+  accepted_event_ids: string[];
+  resource_map: Record<string, { entity_type: string; server_id: string }>;
+  failures: Array<{ code: string; detail?: string; current_version?: number; entity_id?: string; conflicts?: unknown[] }>;
+  device_last_hash: string;
+  server_time: string;
+  key_id: string;
+  receipt_signature: string;
+  replayed?: boolean;
+}
+
+export interface LocalResult {
+  cacheId: string;
+  protocolId: string;
+  stepKey: string;
+  version: number;
+  value: JsonValue;
+  acceptanceStatus: string;
+  correctionReason: string | null;
+  eventId: string;
+  serverId: string | null;
+  synced: boolean;
+  conflict: boolean;
+  cancelled?: boolean;
+}
+
+export interface Report {
+  id: string;
+  protocol_id: string;
+  version: number;
+  language: string;
+  status: string;
+  pdf_sha256: string;
+  manifest: Record<string, JsonValue>;
+  created_by: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  created_at: string;
+}
+
+export interface AuditEvent {
+  id: number;
+  event_id: string;
+  occurred_at: string;
+  user_id: string | null;
+  site_id: string | null;
+  entity_type: string;
+  entity_id: string;
+  action: string;
+  old_value: unknown;
+  new_value: unknown;
+  reason: string | null;
+  device_id: string | null;
+  details: unknown;
+  previous_hash: string;
+  hash: string;
+}
+
+export interface EncryptedPayload {
+  version: 1;
+  iv: string;
+  data: string;
+}
