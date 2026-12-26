@@ -64,6 +64,7 @@ def main() -> None:
         }
         site = Site(id=uuid4(), code="E2E", name="E2E site")
         db.add_all([site, *roles.values()])
+        db.flush()
         users = {}
         assignments = {
             "admin": "admin",
@@ -92,6 +93,7 @@ def main() -> None:
                     site_id=None if username == "admin" else site.id,
                 )
             )
+        db.flush()
         asset = Asset(
             id=uuid4(),
             site_id=site.id,
@@ -148,7 +150,11 @@ def main() -> None:
                 "E2E-IQOQ-001-webkit",
             )
         ]
-        db.add_all([asset, instrument, template, *protocols])
+        db.add(asset)
+        db.flush()
+        db.add_all([instrument, template])
+        db.flush()
+        db.add_all(protocols)
         db.commit()
         print(",".join(str(protocol.id) for protocol in protocols))
 

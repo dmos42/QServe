@@ -109,7 +109,13 @@ def main() -> None:
                 )
                 for protocol_index in range(500)
             ]
-            db.add_all([site, *users, *assignments, template, *assets, *protocols])
+            db.add(site)
+            db.add_all([*users, *assignments])
+            db.flush()
+            db.add(template)
+            db.add_all(assets)
+            db.flush()
+            db.add_all(protocols)
             db.commit()
     print("Created 4 sites, 120 users, 2000 assets and 2000 protocols")
 
