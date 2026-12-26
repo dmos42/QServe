@@ -17,7 +17,10 @@ from app.routers import (
     assets,
     attachments,
     auth,
+    backup,
     deviations,
+    imports,
+    operations,
     protocols,
     reports,
     signatures,
@@ -97,8 +100,11 @@ def ready() -> dict[str, str]:
 
 
 app.include_router(auth.router)
+app.include_router(backup.router)
 app.include_router(assets.router)
 app.include_router(attachments.router)
+app.include_router(imports.router)
+app.include_router(operations.router)
 app.include_router(templates.router)
 app.include_router(protocols.router)
 app.include_router(reports.router)

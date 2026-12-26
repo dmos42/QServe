@@ -74,6 +74,7 @@ def review_deviation(
         payload.password,
         "password",
         context.request_id,
+        mfa_code=payload.mfa_code,
     )
     record_audit(
         db,

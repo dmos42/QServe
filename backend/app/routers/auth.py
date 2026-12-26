@@ -1,7 +1,10 @@
+import base64
+import io
 from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+import qrcode
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
@@ -9,8 +12,16 @@ from app.audit import record_audit
 from app.db import get_db
 from app.dependencies import AuthContext, get_auth_context
 from app.models import AuthSession, OfflineGrant, User, UserRole, utcnow
-from app.schemas import LoginRequest, RefreshRequest, user_payload
+from app.schemas import LoginRequest, MfaDisable, MfaEnable, RefreshRequest, user_payload
 from app.security import as_utc, new_token, token_digest, user_can_authenticate, verify_password
+from app.services.mfa import (
+    encrypt_secret,
+    issue_recovery_codes,
+    mfa_state,
+    new_secret,
+    provisioning_uri,
+    verify_mfa,
+)
 from app.services.signing import SigningService, get_signing_service
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -35,6 +46,7 @@ def issue_grant(db: Session, user: User, device_id: str, signer: SigningService)
         "grant_id": str(grant.id),
         "user": user_payload(user),
         "device_id": device_id,
+        "offline_allowed": not user.mfa_enabled,
         "issued_at": grant.issued_at.isoformat(),
         "expires_at": grant.expires_at.isoformat(),
         "server_time": now.isoformat(),
@@ -87,6 +99,8 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         and verify_password(user.password_hash, payload.password)
         and user_can_authenticate(user)
     )
+    if valid and user is not None and user.mfa_enabled:
+        valid = verify_mfa(user, payload.mfa_code)
     if not valid:
         if user is not None:
             user.failed_login_count += 1
@@ -231,3 +245,77 @@ def logout(context: AuthContext = Depends(get_auth_context), db: Session = Depen
         device_id=context.session.device_id,
     )
     db.commit()
+
+
+@router.get("/mfa/status")
+def mfa_status(context: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    return mfa_state(context.user)
+
+
+@router.post("/mfa/enroll")
+def enroll_mfa(
+    response: Response,
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    if context.user.mfa_enabled:
+        raise HTTPException(status_code=409, detail="MFA is already enabled")
+    secret = new_secret()
+    context.user.mfa_secret = encrypt_secret(secret)
+    context.user.mfa_enabled = False
+    context.user.mfa_recovery_hashes = []
+    db.flush()
+    record_audit(db, "auth.mfa.enrollment_started", "user", context.user.id, context.user.id, request_id=context.request_id, device_id=context.session.device_id)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    uri = provisioning_uri(context.user, secret)
+    image = qrcode.make(uri)
+    buffer = io.BytesIO()
+    image.save(buffer)
+    qr_code = base64.b64encode(buffer.getvalue()).decode()
+    return {"otpauth_url": uri, "manual_secret": secret, "qr_code_data_uri": f"data:image/png;base64,{qr_code}", "status": mfa_state(context.user)}
+
+
+@router.post("/mfa/enable")
+def enable_mfa(
+    payload: MfaEnable,
+    response: Response,
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    if context.user.mfa_enabled:
+        raise HTTPException(status_code=409, detail="MFA is already enabled")
+    if not context.user.mfa_secret or not verify_mfa(context.user, payload.code):
+        raise HTTPException(status_code=401, detail="Invalid MFA code")
+    context.user.mfa_enabled = True
+    recovery_codes = issue_recovery_codes(context.user)
+    now = utcnow()
+    for grant in db.scalars(select(OfflineGrant).where(OfflineGrant.user_id == context.user.id, OfflineGrant.revoked_at.is_(None))):
+        grant.revoked_at = now
+    for session in db.scalars(select(AuthSession).where(AuthSession.user_id == context.user.id, AuthSession.id != context.session.id, AuthSession.revoked_at.is_(None))):
+        session.revoked_at = now
+    record_audit(db, "auth.mfa.enabled", "user", context.user.id, context.user.id, request_id=context.request_id, device_id=context.session.device_id)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {**mfa_state(context.user), "recovery_codes": recovery_codes}
+
+
+@router.post("/mfa/disable")
+def disable_mfa(
+    payload: MfaDisable,
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    if not context.user.mfa_enabled:
+        raise HTTPException(status_code=409, detail="MFA is not enabled")
+    if not verify_password(context.user.password_hash, payload.password) or not verify_mfa(context.user, payload.code):
+        raise HTTPException(status_code=401, detail="Re-authentication failed")
+    context.user.mfa_enabled = False
+    context.user.mfa_secret = None
+    context.user.mfa_recovery_hashes = []
+    now = utcnow()
+    for grant in db.scalars(select(OfflineGrant).where(OfflineGrant.user_id == context.user.id, OfflineGrant.revoked_at.is_(None))):
+        grant.revoked_at = now
+    record_audit(db, "auth.mfa.disabled", "user", context.user.id, context.user.id, request_id=context.request_id, device_id=context.session.device_id)
+    db.commit()
+    return mfa_state(context.user)

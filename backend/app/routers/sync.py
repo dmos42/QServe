@@ -12,6 +12,7 @@ from app.db import get_db
 from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import (
     DeviceChain,
+    OfflineGrant,
     OfflinePackage,
     Protocol,
     ProtocolStatus,
@@ -81,6 +82,23 @@ def validate_package(db: Session, protocol: Protocol, context: AuthContext, devi
     if package is None or as_utc(package.expires_at) <= utcnow():
         raise SyncFailure(409, "offline_package_required", "A valid offline package is required")
     signer = get_signing_service()
+    grant = db.scalar(
+        select(OfflineGrant)
+        .where(
+            OfflineGrant.user_id == context.user.id,
+            OfflineGrant.device_id == device_id,
+            OfflineGrant.revoked_at.is_(None),
+        )
+        .order_by(OfflineGrant.issued_at.desc())
+        .limit(1)
+    )
+    if (
+        grant is None
+        or as_utc(grant.expires_at) <= utcnow()
+        or grant.payload.get("offline_allowed") is False
+        or not signer.verify_value(grant.payload, grant.signature)
+    ):
+        raise SyncFailure(409, "offline_grant_required", "A valid offline grant is required")
     if not signer.verify_value(package.payload, package.signature):
         raise SyncFailure(422, "offline_package_integrity", "Offline package signature is invalid")
     if package.payload["protocol"]["content_hash"] != protocol.content_hash:
@@ -94,7 +112,7 @@ def validate_package(db: Session, protocol: Protocol, context: AuthContext, devi
 
 def apply_event(
     db: Session, event: SyncEventInput, batch: SyncBatch, context: AuthContext, request_id: str
-) -> None:
+) -> dict[str, str]:
     try:
         protocol_id = UUID(event.entity_id)
     except ValueError as exc:
@@ -108,8 +126,8 @@ def apply_event(
         data["device_time"] = event.device_time
         result_input = ResultInput.model_validate(data)
         result_input.base_version = event.base_version
-        create_result(db, protocol, result_input, context, request_id)
-        return
+        result = create_result(db, protocol, result_input, context, request_id)
+        return {"entity_type": "result", "server_id": str(result.id)}
     if event.base_version != protocol.version:
         raise VersionConflict(protocol.id, protocol.version)
     if event.entity_type == "deviation":
@@ -118,8 +136,8 @@ def apply_event(
         data["device_id"] = batch.device_id
         data["device_time"] = event.device_time
         deviation_input = DeviationCreate.model_validate(data)
-        create_deviation(db, protocol, deviation_input, context, request_id)
-        return
+        deviation = create_deviation(db, protocol, deviation_input, context, request_id)
+        return {"entity_type": "deviation", "server_id": str(deviation.id)}
     if event.entity_type == "protocol":
         status_input = ProtocolStatusChange.model_validate(event.payload)
         if status_input.target not in {
@@ -149,7 +167,7 @@ def apply_event(
             device_id=batch.device_id,
             site_id=protocol.site_id,
         )
-        return
+        return {"entity_type": "protocol", "server_id": str(protocol.id)}
     raise SyncFailure(422, "unsupported_event", "Unsupported event type")
 
 
@@ -160,12 +178,14 @@ def receipt(
     accepted: list[UUID],
     failures: list[dict[str, Any]],
     device_hash: str,
+    resource_map: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
     signer = get_signing_service()
     payload = {
         "batch_id": str(batch.id),
         "status": status,
         "accepted_event_ids": [str(item) for item in accepted],
+        "resource_map": resource_map,
         "failures": failures,
         "device_last_hash": device_hash,
         "server_time": utcnow().isoformat(),
@@ -211,6 +231,7 @@ def synchronize(
     db.add(batch)
     db.flush()
     accepted: list[UUID] = []
+    resource_map: dict[str, dict[str, str]] = {}
     failures: list[dict[str, Any]] = []
     device_hash = ZERO_HASH
     status = "accepted"
@@ -255,7 +276,7 @@ def synchronize(
                         "Client hash chain is invalid",
                         [{"event_id": str(event.id), "expected_hash": expected_hash}],
                     )
-                apply_event(db, event, batch, context, request_id)
+                resource_map[str(event.id)] = apply_event(db, event, batch, context, request_id)
                 db.add(
                     SyncEvent(
                         id=event.id,
@@ -299,13 +320,14 @@ def synchronize(
         device_hash = ZERO_HASH
     if status != "accepted":
         accepted = []
+        resource_map = {}
         chain = db.scalar(
             select(DeviceChain).where(
                 DeviceChain.user_id == context.user.id, DeviceChain.device_id == payload.device_id
             )
         )
         device_hash = chain.last_hash if chain else ZERO_HASH
-    response = receipt(db, batch, status, accepted, failures, device_hash)
+    response = receipt(db, batch, status, accepted, failures, device_hash, resource_map)
     batch.status = status
     batch.response = response
     record_audit(

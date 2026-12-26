@@ -205,6 +205,7 @@ def change_template_status(
             payload.password or "",
             "password",
             context.request_id,
+            mfa_code=payload.mfa_code,
         )
     record_audit(
         db,

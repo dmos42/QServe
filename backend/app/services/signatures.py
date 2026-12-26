@@ -10,6 +10,7 @@ from app.canonical import chain_hash, hash_value
 from app.dependencies import AuthContext, authorize
 from app.models import Deviation, DocumentTemplate, Protocol, Report, Signature, utcnow
 from app.security import verify_password
+from app.services.mfa import mfa_required, verify_mfa
 from app.services.signing import get_signing_service
 
 PERMISSIONS: dict[tuple[str, str], str] = {
@@ -96,9 +97,12 @@ def create_signature(
     reauth_method: str,
     request_id: str,
     result_record: Any | None = None,
+    mfa_code: str | None = None,
 ) -> Signature:
     if not verify_password(context.user.password_hash, password):
         raise HTTPException(status_code=401, detail="Re-authentication failed")
+    if mfa_required(context.user, reauth_method) and not verify_mfa(context.user, mfa_code):
+        raise HTTPException(status_code=401, detail="MFA re-authentication failed")
     permission = PERMISSIONS.get((entity_type, meaning))
     if permission is None:
         raise HTTPException(status_code=422, detail="Unsupported signature meaning")

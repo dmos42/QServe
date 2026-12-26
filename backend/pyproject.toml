@@ -69,3 +69,4 @@ disable_error_code = ["import-untyped"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/conftest.py" = ["E402", "S105"]
+"app/services/backup.py" = ["S603"]

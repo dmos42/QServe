@@ -18,10 +18,15 @@ ROLE_PERMISSIONS = {
         "inspection.read",
         "search.read",
         "notification.read",
+        "notification.create",
+        "notification.dispatch",
+        "import.read",
     ],
     "redacteur": [
         "asset.read",
         "asset.create",
+        "asset.update",
+        "attachment.create",
         "template.create",
         "template.read",
         "template.review.submit",
@@ -32,7 +37,9 @@ ROLE_PERMISSIONS = {
         "report.submit",
         "report.read",
         "search.read",
+        "notification.read",
         "import.create",
+        "import.read",
     ],
     "executant": [
         "asset.read",
@@ -43,6 +50,7 @@ ROLE_PERMISSIONS = {
         "attachment.create",
         "sync.create",
         "report.read",
+        "search.read",
         "notification.read",
     ],
     "relecteur": [
@@ -52,6 +60,7 @@ ROLE_PERMISSIONS = {
         "protocol.results.review",
         "report.read",
         "audit.read",
+        "search.read",
         "notification.read",
     ],
     "auditeur": [
@@ -61,6 +70,7 @@ ROLE_PERMISSIONS = {
         "report.read",
         "audit.read",
         "search.read",
+        "notification.read",
     ],
 }
 
@@ -83,6 +93,7 @@ def bootstrap() -> None:
                 raise RuntimeError("QSERVE_BOOTSTRAP_ADMIN_PASSWORD is required")
             admin = User(
                 username="admin",
+                email=os.environ.get("QSERVE_BOOTSTRAP_ADMIN_EMAIL"),
                 display_name="Administrator",
                 password_hash=hash_password(password),
             )

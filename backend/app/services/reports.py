@@ -323,7 +323,7 @@ def create_report(
 
 
 def approve_and_finalize_report(
-    db: Session, report: Report, context: AuthContext, password: str
+    db: Session, report: Report, context: AuthContext, password: str, mfa_code: str | None = None
 ) -> Signature:
     from app.services.signatures import create_signature
 
@@ -336,7 +336,7 @@ def approve_and_finalize_report(
     if hash_value(current) != report.manifest["content_hash"]:
         raise HTTPException(status_code=409, detail="Report is stale; create a new version")
     signature = create_signature(
-        db, "report", report.id, "approval", context, password, "password", context.request_id
+        db, "report", report.id, "approval", context, password, "password", context.request_id, mfa_code=mfa_code
     )
     report.status = "finalizing"
     db.flush()

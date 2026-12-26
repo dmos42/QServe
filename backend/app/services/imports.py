@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from docx import Document
+from fastapi import HTTPException
+from openpyxl import load_workbook
+from pypdf import PdfReader
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.audit import record_audit
+from app.dependencies import AuthContext, authorize
+from app.models import Asset, QualificationStatus, Site
+from app.schemas import AssetCreate, AssetUpdate, asset_payload
+
+MAX_IMPORT_ROWS = 10_000
+MAX_EXTRACTED_CHARACTERS = 1_000_000
+ASSET_FIELDS = (
+    "site_id",
+    "site_code",
+    "parent_id",
+    "parent_code",
+    "asset_type",
+    "code",
+    "name",
+    "domain",
+    "qualification_status",
+    "qualification_due_at",
+    "calibration_valid_until",
+    "attributes",
+    "version",
+    "change_reason",
+)
+
+
+def sha256_data(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    result = str(value).strip()
+    return result or None
+
+
+def _rows_from_csv(data: bytes) -> list[dict[str, Any]]:
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("CSV must be UTF-8") from exc
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames or any(not name or not name.strip() for name in reader.fieldnames):
+        raise ValueError("CSV headers are required")
+    if len(set(reader.fieldnames)) != len(reader.fieldnames):
+        raise ValueError("CSV headers must be unique")
+    return [dict(row) for row in reader]
+
+
+def _rows_from_excel(data: bytes) -> list[dict[str, Any]]:
+    try:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as exc:
+        raise ValueError("Invalid Excel workbook") from exc
+    try:
+        sheet = workbook.active
+        values = sheet.iter_rows(values_only=True)
+        try:
+            headers = [_text(value) for value in next(values)]
+        except StopIteration as exc:
+            raise ValueError("Excel workbook is empty") from exc
+        if not headers or any(not header for header in headers):
+            raise ValueError("Excel headers are required")
+        if len(set(headers)) != len(headers):
+            raise ValueError("Excel headers must be unique")
+        rows: list[dict[str, Any]] = []
+        for values_row in values:
+            rows.append(
+                {str(header): value for header, value in zip(headers, values_row, strict=False)}
+            )
+            if len(rows) > MAX_IMPORT_ROWS:
+                raise ValueError("Too many import rows")
+        return rows
+    finally:
+        workbook.close()
+
+
+def read_table(filename: str, data: bytes) -> list[dict[str, Any]]:
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".csv":
+        rows = _rows_from_csv(data)
+    elif suffix in {".xlsx", ".xlsm"}:
+        rows = _rows_from_excel(data)
+    else:
+        raise ValueError("Asset imports require CSV, XLSX or XLSM")
+    if len(rows) > MAX_IMPORT_ROWS:
+        raise ValueError("Too many import rows")
+    return rows
+
+
+def _mapping(mapping: dict[str, Any]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for field in ASSET_FIELDS:
+        value = mapping.get(field, field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Invalid mapping for {field}")
+        result[field] = value
+    return result
+
+
+def _datetime_value(value: Any, field: str) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        return datetime.combine(value, datetime.min.time())
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {field}")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field} must include a timezone")
+    return parsed
+
+
+def _attributes(value: Any) -> dict[str, Any]:
+    if value is None or value == "":
+        return {}
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError("attributes must be a JSON object") from exc
+    if not isinstance(value, dict):
+        raise ValueError("attributes must be a JSON object")
+    return value
+
+
+def _uuid(value: Any, field: str) -> UUID | None:
+    if value is None or value == "":
+        return None
+    try:
+        return UUID(str(value))
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid {field}") from exc
+
+
+def _row_value(row: dict[str, Any], fields: dict[str, str], field: str) -> Any:
+    return row.get(fields[field])
+
+
+def validate_asset_rows(
+    db: Session,
+    rows: list[dict[str, Any]],
+    mapping: dict[str, Any],
+    context: AuthContext,
+    update_existing: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    fields = _mapping(mapping)
+    sites = db.scalars(select(Site).where(Site.active.is_(True))).all()
+    sites_by_code = {site.code: site for site in sites}
+    sites_by_id = {str(site.id): site for site in sites}
+    existing = {
+        asset.code: asset
+        for asset in db.scalars(select(Asset).where(Asset.deleted_at.is_(None))).all()
+    }
+    valid: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+    for index, row in enumerate(rows, start=2):
+        try:
+            code = _text(_row_value(row, fields, "code"))
+            name = _text(_row_value(row, fields, "name"))
+            domain = _text(_row_value(row, fields, "domain"))
+            asset_type = _text(_row_value(row, fields, "asset_type"))
+            if not code or not name or not domain or not asset_type:
+                raise ValueError("code, name, domain and asset_type are required")
+            if code in seen_codes:
+                raise ValueError("Duplicate code in import")
+            seen_codes.add(code)
+            site_ref = _text(_row_value(row, fields, "site_id")) or _text(
+                _row_value(row, fields, "site_code")
+            )
+            site = sites_by_id.get(site_ref or "") or sites_by_code.get((site_ref or "").upper())
+            if site is None:
+                raise ValueError("Unknown or inactive site")
+            current = existing.get(code)
+            if current is not None and not update_existing:
+                raise ValueError("Asset code already exists")
+            status_value = (
+                _text(_row_value(row, fields, "qualification_status"))
+                or QualificationStatus.NOT_QUALIFIED.value
+            )
+            status = QualificationStatus(status_value)
+            attributes = _attributes(_row_value(row, fields, "attributes"))
+            parent_id = _uuid(_row_value(row, fields, "parent_id"), "parent_id")
+            parent_code = _text(_row_value(row, fields, "parent_code"))
+            normalized: dict[str, Any] = {
+                "row": index,
+                "site_id": site.id,
+                "site_code": site.code,
+                "parent_id": parent_id,
+                "parent_code": parent_code,
+                "asset_type": asset_type,
+                "code": code,
+                "name": name,
+                "domain": domain,
+                "qualification_status": status,
+                "qualification_due_at": _datetime_value(
+                    _row_value(row, fields, "qualification_due_at"), "qualification_due_at"
+                ),
+                "calibration_valid_until": _datetime_value(
+                    _row_value(row, fields, "calibration_valid_until"), "calibration_valid_until"
+                ),
+                "attributes": attributes,
+                "current": current,
+            }
+            if current is not None:
+                version = int(_row_value(row, fields, "version") or 0)
+                reason = _text(_row_value(row, fields, "change_reason"))
+                update = AssetUpdate.model_validate(
+                    {
+                        "version": version,
+                        "name": name,
+                        "parent_id": str(parent_id) if parent_id else None,
+                        "qualification_due_at": normalized["qualification_due_at"],
+                        "calibration_valid_until": normalized["calibration_valid_until"],
+                        "attributes": attributes,
+                        "change_reason": reason or "",
+                    }
+                )
+                if update.version != current.version:
+                    raise ValueError("Asset version conflict")
+                authorize(context, "asset.update", current.site_id, current.domain)
+                normalized["update"] = update
+            else:
+                create = AssetCreate.model_validate(
+                    {
+                        "site_id": str(site.id),
+                        "parent_id": str(parent_id) if parent_id else None,
+                        "asset_type": asset_type,
+                        "code": code,
+                        "name": name,
+                        "domain": domain,
+                        "qualification_due_at": normalized["qualification_due_at"],
+                        "calibration_valid_until": normalized["calibration_valid_until"],
+                        "attributes": attributes,
+                    }
+                )
+                authorize(context, "asset.create", site.id, domain)
+                normalized["create"] = create
+            valid.append(normalized)
+        except (ValueError, TypeError, HTTPException) as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            errors.append(
+                {"row": index, "code": _text(row.get(fields["code"])), "error": str(detail)}
+            )
+    _validate_parents(db, valid, existing, errors)
+    return valid, errors
+
+
+def _validate_parents(
+    db: Session,
+    rows: list[dict[str, Any]],
+    existing: dict[str, Asset],
+    errors: list[dict[str, Any]],
+) -> None:
+    by_code = {str(row["code"]): row for row in rows}
+    for row in rows:
+        parent_code = row.get("parent_code")
+        parent_id = row.get("parent_id")
+        parent: Asset | None = None
+        if parent_code:
+            parent = existing.get(str(parent_code))
+            if parent is None and str(parent_code) in by_code:
+                parent_row = by_code[str(parent_code)]
+                parent_id = parent_row.get("parent_id")
+                if parent_row is row:
+                    errors.append(
+                        {
+                            "row": row["row"],
+                            "code": row["code"],
+                            "error": "Asset cannot be its own parent",
+                        }
+                    )
+                    continue
+                row["parent_code_resolved"] = str(parent_code)
+                continue
+            if parent is None:
+                errors.append(
+                    {"row": row["row"], "code": row["code"], "error": "Unknown parent_code"}
+                )
+                continue
+        if parent_id is not None:
+            parent = db.get(Asset, parent_id)
+            if parent is None or parent.deleted_at is not None:
+                errors.append(
+                    {"row": row["row"], "code": row["code"], "error": "Unknown parent_id"}
+                )
+                continue
+        if parent is not None and parent.site_id != row["site_id"]:
+            errors.append({"row": row["row"], "code": row["code"], "error": "Parent site mismatch"})
+        row["parent_resolved"] = parent
+    for row in rows:
+        seen: set[str] = set()
+        current: dict[str, Any] = row
+        while current.get("parent_code_resolved"):
+            code = str(current["parent_code_resolved"])
+            if code in seen:
+                errors.append(
+                    {"row": row["row"], "code": row["code"], "error": "Parent cycle detected"}
+                )
+                break
+            seen.add(code)
+            candidate = by_code.get(code)
+            if candidate is None:
+                break
+            current = candidate
+
+
+def apply_asset_rows(
+    db: Session,
+    rows: list[dict[str, Any]],
+    context: AuthContext,
+    request_id: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    created = 0
+    updated = 0
+    if not dry_run:
+        for row in rows:
+            current: Asset | None = row["current"]
+            if current is None:
+                create: AssetCreate = row["create"]
+                asset = Asset(
+                    site_id=create.site_id,
+                    parent_id=create.parent_id,
+                    asset_type=create.asset_type,
+                    code=create.code.upper(),
+                    name=create.name,
+                    domain=create.domain,
+                    qualification_status=row["qualification_status"],
+                    qualification_due_at=create.qualification_due_at,
+                    calibration_valid_until=create.calibration_valid_until,
+                    attributes=create.attributes,
+                    created_by=context.user.id,
+                )
+                db.add(asset)
+                db.flush()
+                row["asset"] = asset
+                created += 1
+                record_audit(
+                    db,
+                    "asset.imported",
+                    "asset",
+                    asset.id,
+                    context.user.id,
+                    new_value=asset_payload(asset),
+                    request_id=request_id,
+                    site_id=asset.site_id,
+                )
+            else:
+                update: AssetUpdate = row["update"]
+                before = asset_payload(current)
+                current.name = update.name or current.name
+                current.parent_id = update.parent_id
+                current.qualification_due_at = update.qualification_due_at
+                current.calibration_valid_until = update.calibration_valid_until
+                current.attributes = update.attributes or {}
+                current.version += 1
+                updated += 1
+                row["asset"] = current
+                record_audit(
+                    db,
+                    "asset.imported_update",
+                    "asset",
+                    current.id,
+                    context.user.id,
+                    old_value=before,
+                    new_value=asset_payload(current),
+                    reason=update.change_reason,
+                    request_id=request_id,
+                    site_id=current.site_id,
+                )
+        for row in rows:
+            item_asset: Asset = row["asset"]
+            parent_code = row.get("parent_code_resolved")
+            if parent_code:
+                parent_row = next((item for item in rows if item["code"] == parent_code), None)
+                parent = parent_row.get("asset") if parent_row else None
+                if parent is not None:
+                    item_asset.parent_id = parent.id
+            elif row.get("parent_resolved") is not None:
+                item_asset.parent_id = row["parent_resolved"].id
+        db.flush()
+    return {
+        "created": created,
+        "updated": updated,
+        "would_create": sum(1 for row in rows if row["current"] is None),
+        "would_update": sum(1 for row in rows if row["current"] is not None),
+    }
+
+
+def extract_document(filename: str, data: bytes) -> dict[str, Any]:
+    suffix = Path(filename).suffix.lower()
+    text = ""
+    metadata: dict[str, Any] = {"format": suffix.lstrip(".") or "unknown"}
+    if suffix == ".docx":
+        try:
+            document = Document(io.BytesIO(data))
+        except Exception as exc:
+            raise ValueError("Invalid Word document") from exc
+        paragraphs = [paragraph.text for paragraph in document.paragraphs]
+        tables = [
+            [cell.text for row in table.rows for cell in row.cells] for table in document.tables
+        ]
+        text = "\n".join(paragraphs + ["\t".join(row) for table in tables for row in table])
+        metadata["paragraphs"] = len(document.paragraphs)
+        metadata["tables"] = len(document.tables)
+    elif suffix == ".pdf":
+        try:
+            reader = PdfReader(io.BytesIO(data))
+            if reader.is_encrypted:
+                raise ValueError("Encrypted PDF is not supported")
+            pages = []
+            for page in reader.pages[:1000]:
+                pages.append(page.extract_text() or "")
+                if sum(len(item) for item in pages) > MAX_EXTRACTED_CHARACTERS:
+                    raise ValueError("Extracted document is too large")
+            text = "\n".join(pages)
+            metadata["pages"] = len(reader.pages)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError("Invalid PDF document") from exc
+    elif suffix in {".xlsx", ".xlsm", ".csv"}:
+        rows = read_table(filename, data)
+        text = "\n".join(" | ".join(_text(value) or "" for value in row.values()) for row in rows)
+        metadata["rows"] = len(rows)
+    elif suffix in {".txt", ".json", ".xml", ".csv"}:
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Document text must be UTF-8") from exc
+    else:
+        raise ValueError("Unsupported document format")
+    if len(text) > MAX_EXTRACTED_CHARACTERS:
+        raise ValueError("Extracted document is too large")
+    metadata.update(
+        {"characters": len(text), "text_sha256": sha256_data(text.encode()), "preview": text[:500]}
+    )
+    return metadata

@@ -34,8 +34,12 @@ def create_user(
     username = payload.username.lower()
     if db.scalar(select(User.id).where(User.username == username)):
         raise HTTPException(status_code=409, detail="Username already exists")
+    email = str(payload.email).lower() if payload.email else None
+    if email and db.scalar(select(User.id).where(User.email == email)):
+        raise HTTPException(status_code=409, detail="Email already exists")
     user = User(
         username=username,
+        email=email,
         display_name=payload.display_name,
         password_hash=hash_password(payload.password),
         language=payload.language,

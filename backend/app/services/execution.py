@@ -12,6 +12,7 @@ from app.models import Deviation, DeviationStatus, Protocol, ProtocolResult, Pro
 from app.schemas import DeviationCreate, ResultInput
 from app.security import as_utc
 from app.services.acceptance import evaluate_acceptance
+from app.services.notifications import notify_users
 
 
 class VersionConflict(Exception):
@@ -38,6 +39,8 @@ def create_result(
     request_id: str,
 ) -> ProtocolResult:
     authorize(context, "protocol.execute", protocol.site_id, protocol.domain)
+    if payload.device_id is not None and payload.device_id != context.session.device_id:
+        raise HTTPException(status_code=403, detail="Device does not match authenticated session")
     if ProtocolStatus(protocol.status) != ProtocolStatus.IN_PROGRESS:
         raise HTTPException(status_code=409, detail="Protocol is not in execution")
     step = next(
@@ -126,6 +129,20 @@ def create_deviation(
     )
     db.add(deviation)
     db.flush()
+    notify_users(
+        db,
+        "quality.deviation.approve",
+        protocol.site_id,
+        protocol.domain,
+        "deviation.review",
+        {"fr": "Écart à reviewer", "en": "Deviation requiring review"},
+        {
+            "fr": f"Un écart est ouvert sur le protocole {protocol.code}.",
+            "en": f"A deviation is open on protocol {protocol.code}.",
+        },
+        f"deviation:{deviation.id}",
+        exclude_user_id=context.user.id,
+    )
     record_audit(
         db,
         "deviation.created",

@@ -47,15 +47,15 @@ def get_auth_context(
     return AuthContext(session.user, session, getattr(request.state, "request_id", ""))
 
 
-def authorize(
-    context: AuthContext,
+def user_has_permission(
+    user: User,
     permission: str,
     site_id: UUID | None = None,
     domain: str | None = None,
     at: datetime | None = None,
-) -> None:
+) -> bool:
     current = at or utcnow()
-    for assignment in context.user.roles:
+    for assignment in user.roles:
         if assignment.expires_at is not None and as_utc(assignment.expires_at) <= current:
             continue
         permissions = assignment.role.permissions or []
@@ -70,5 +70,30 @@ def authorize(
             continue
         if assignment.domain is not None and assignment.domain != domain:
             continue
+        return True
+    return False
+
+
+def authorize_any(context: AuthContext, permission: str) -> None:
+    if any(
+        user_has_permission(
+            context.user,
+            permission,
+            assignment.site_id,
+            assignment.domain,
+        )
+        for assignment in context.user.roles
+    ):
         return
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+
+
+def authorize(
+    context: AuthContext,
+    permission: str,
+    site_id: UUID | None = None,
+    domain: str | None = None,
+    at: datetime | None = None,
+) -> None:
+    if not user_has_permission(context.user, permission, site_id, domain, at):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")

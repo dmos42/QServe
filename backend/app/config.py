@@ -25,13 +25,24 @@ class Settings(BaseSettings):
     max_login_failures: int = 5
     login_lock_minutes: int = 15
     max_upload_bytes: int = 25 * 1024 * 1024
+    max_backup_bytes: int = 5 * 1024 * 1024 * 1024
+    maintenance_mode: bool = False
     time_drift_seconds: int = 300
     signing_private_key: SecretStr | None = None
     signing_private_key_file: Path | None = None
+    mfa_encryption_key: SecretStr | None = None
+    mfa_encryption_key_file: Path | None = None
+    mfa_issuer: str = "QServe"
     bootstrap_admin_password: SecretStr | None = None
     smtp_host: str | None = None
     smtp_port: int = 25
     smtp_from: str = "qserve@localhost"
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_use_tls: bool = False
+    smtp_timeout_seconds: int = 10
+    requalification_warning_days: int = 30
+    calibration_warning_days: int = 30
     docs_enabled: bool = True
 
     def signing_key_bytes(self) -> bytes | None:

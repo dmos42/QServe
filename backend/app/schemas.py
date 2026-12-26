@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.models import Asset, DocumentTemplate, Protocol, ProtocolStatus, User
 
@@ -16,6 +16,7 @@ class LoginRequest(InputModel):
     username: str = Field(min_length=1, max_length=120)
     password: str = Field(min_length=1, max_length=128)
     device_id: str = Field(min_length=8, max_length=120)
+    mfa_code: str | None = Field(default=None, max_length=64)
 
 
 class RefreshRequest(InputModel):
@@ -25,6 +26,7 @@ class RefreshRequest(InputModel):
 
 class UserCreate(InputModel):
     username: str = Field(min_length=3, max_length=120, pattern=r"^[a-zA-Z0-9_.@-]+$")
+    email: EmailStr | None = None
     display_name: str = Field(min_length=1, max_length=200)
     password: str = Field(min_length=12, max_length=128)
     language: str = Field(default="fr", pattern="^(fr|en)$")
@@ -83,6 +85,7 @@ class TemplateStatusChange(InputModel):
     target: str = Field(pattern="^(in_review|approved|effective|retired|draft)$")
     reason: str | None = Field(default=None, max_length=1000)
     password: str | None = Field(default=None, max_length=128)
+    mfa_code: str | None = Field(default=None, max_length=64)
 
 
 class ProtocolCreate(InputModel):
@@ -96,6 +99,7 @@ class ProtocolStatusChange(InputModel):
     target: ProtocolStatus
     reason: str | None = Field(default=None, max_length=2000)
     password: str | None = Field(default=None, max_length=128)
+    mfa_code: str | None = Field(default=None, max_length=64)
 
 
 class ResultInput(InputModel):
@@ -123,6 +127,7 @@ class DeviationReview(InputModel):
     target: str = Field(pattern="^(approved|rejected)$")
     reason: str = Field(min_length=3, max_length=2000)
     password: str = Field(min_length=1, max_length=128)
+    mfa_code: str | None = Field(default=None, max_length=64)
 
 
 class SignatureCreate(InputModel):
@@ -131,6 +136,16 @@ class SignatureCreate(InputModel):
     meaning: str = Field(min_length=2, max_length=60)
     password: str = Field(min_length=1, max_length=128)
     reauth_method: str = Field(default="password", pattern="^(password|password_mfa)$")
+    mfa_code: str | None = Field(default=None, max_length=64)
+
+
+class MfaEnable(InputModel):
+    code: str = Field(min_length=6, max_length=64)
+
+
+class MfaDisable(InputModel):
+    password: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=6, max_length=64)
 
 
 class SyncEventInput(InputModel):
@@ -172,6 +187,10 @@ class ImportRequest(InputModel):
     dry_run: bool = True
 
 
+class ImportLink(InputModel):
+    protocol_id: UUID
+
+
 def enum_value(value: Any) -> Any:
     return value.value if isinstance(value, Enum) else value
 
@@ -190,6 +209,8 @@ def user_payload(user: User) -> dict[str, Any]:
     return {
         "id": str(user.id),
         "username": user.username,
+        "email": user.email,
+        "mfa_enabled": user.mfa_enabled,
         "display_name": user.display_name,
         "language": user.language,
         "is_external": user.is_external,

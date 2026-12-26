@@ -11,6 +11,7 @@ from app.models import (
     ProtocolStatus,
     Signature,
 )
+from app.services.notifications import notify_protocol_status
 
 TRANSITIONS: dict[ProtocolStatus, set[ProtocolStatus]] = {
     ProtocolStatus.DRAFT: {ProtocolStatus.IN_REVIEW, ProtocolStatus.REJECTED},
@@ -89,6 +90,7 @@ def change_status(
 
         protocol.closed_at = utcnow()
     db.flush()
+    notify_protocol_status(db, protocol, context.user.id)
 
 
 def has_signature(

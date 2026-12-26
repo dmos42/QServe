@@ -21,6 +21,8 @@ def test_sync_accepts_once_and_replays_receipt(env: Environment) -> None:
     body = response.json()
     signature = body.pop("receipt_signature")
     assert get_signing_service().verify_value(body, signature)
+    assert body["resource_map"][event["id"]]["entity_type"] == "result"
+    assert body["resource_map"][event["id"]]["server_id"]
     replay = factory.send([event], key)
     assert replay.status_code == 200, replay.text
     assert replay.json()["replayed"] is True

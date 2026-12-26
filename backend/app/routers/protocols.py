@@ -235,7 +235,7 @@ def change_protocol_status(
             raise HTTPException(status_code=409, detail="Report is required")
         from app.services.reports import approve_and_finalize_report
 
-        report_signature = approve_and_finalize_report(db, report, context, payload.password or "")
+        report_signature = approve_and_finalize_report(db, report, context, payload.password or "", payload.mfa_code)
     change_status(db, protocol, payload.target, context, payload.reason)
     protocol_signature = None
     if payload.target == ProtocolStatus.APPROVED:
@@ -248,6 +248,7 @@ def change_protocol_status(
             payload.password or "",
             "password",
             context.request_id,
+            mfa_code=payload.mfa_code,
         )
     if payload.target == ProtocolStatus.CLOSED:
         protocol.asset.qualification_status = QualificationStatus.QUALIFIED
@@ -315,6 +316,10 @@ def create_offline_package(
 ) -> dict[str, Any]:
     protocol = get_protocol(db, protocol_id)
     authorize(context, "protocol.execute", protocol.site_id, protocol.domain)
+    if device_id != context.session.device_id:
+        raise HTTPException(status_code=403, detail="Device does not match authenticated session")
+    if context.user.mfa_enabled:
+        raise HTTPException(status_code=403, detail="Offline execution requires a validated MFA offline enrollment")
     if ProtocolStatus(protocol.status) not in {
         ProtocolStatus.APPROVED,
         ProtocolStatus.IN_PROGRESS,
@@ -346,6 +351,8 @@ def create_offline_package(
     signer = get_signing_service()
     payload = {
         "package_id": str(package.id),
+        "user_id": str(context.user.id),
+        "device_id": device_id,
         "protocol": protocol_payload(protocol),
         "template": template_payload(protocol.template),
         "asset": asset_payload(protocol.asset),

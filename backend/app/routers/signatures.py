@@ -62,6 +62,7 @@ def sign_record(
         payload.reauth_method,
         context.request_id,
         result,
+        payload.mfa_code,
     )
     db.commit()
     return signature_payload(signature)
