@@ -43,6 +43,13 @@ def test_csv_raw_data_is_normalized_linked_and_paginated(env: Environment) -> No
     assert payload["record_count"] == 2
     assert payload["unit"] == "C"
     assert payload["result_id"] == result.json()["id"]
+    listing = env.client.get(
+        "/api/raw-data",
+        params={"protocol_id": protocol["id"]},
+        headers=env.headers("executor"),
+    )
+    assert listing.status_code == 200, listing.text
+    assert [item["id"] for item in listing.json()] == [payload["id"]]
     records = env.client.get(
         f"/api/raw-data/{payload['id']}/records",
         params={"offset": 1, "limit": 1},

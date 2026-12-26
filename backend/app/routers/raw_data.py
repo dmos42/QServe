@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
@@ -68,6 +69,22 @@ def write_records(records: list[dict[str, Any]]) -> tuple[Path, str]:
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+@router.get("")
+def list_raw_data(
+    protocol_id: UUID,
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> list[dict[str, Any]]:
+    protocol = get_protocol(db, protocol_id)
+    authorize(context, "protocol.read", protocol.site_id, protocol.domain)
+    items = db.scalars(
+        select(RawDataSet)
+        .where(RawDataSet.protocol_id == protocol.id)
+        .order_by(RawDataSet.created_at.desc())
+    ).all()
+    return [raw_payload(item) for item in items]
 
 
 @router.post("", status_code=201)

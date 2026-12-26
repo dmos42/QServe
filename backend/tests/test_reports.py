@@ -95,6 +95,11 @@ def test_complete_report_and_inspection_dossier(env: Environment) -> None:
     )
     assert created.status_code == 201, created.text
     report = created.json()
+    listing = env.client.get(
+        f"/api/reports/protocols/{protocol_id}", headers=env.headers("author")
+    )
+    assert listing.status_code == 200, listing.text
+    assert [item["id"] for item in listing.json()] == [report["id"]]
     closed = env.client.post(
         f"/api/protocols/{protocol_id}/status",
         json={"target": "closed", "password": PASSWORD},

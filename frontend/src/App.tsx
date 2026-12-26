@@ -1,16 +1,34 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { Asset, AuditEvent, JsonValue, LocalResult, Protocol, ProtocolStep, Report, SignedPackage, Site, SyncEvent, SyncReceipt, Template } from './types';
-import { ApiError, OfflineError, apiRequest, downloadRequest, protocolsRequest } from './lib/api';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import type { Asset, AuditEvent, JsonValue, LocalResult, Protocol, ProtocolStep, Report, SignedPackage, Site, SyncEvent, SyncReceipt, Template, WorkflowDefinition } from './types';
+import { OfflineError, apiRequest, downloadRequest, protocolsRequest } from './lib/api';
 import { evaluateAcceptance } from './lib/acceptance';
 import { QServeDatabase, type OutboxRecord } from './lib/db';
 import { SessionManager } from './lib/session';
 import { cancelConflict, changeProtocolStatus, createDeviation, downloadProtocol, resolveConflict, saveAttachment, saveResult, storedProtocols, synchronize } from './lib/protocol';
-import Scanner from './components/Scanner';
+import { displayDate, errorMessage, saveBlob } from './lib/ui';
 import { translate, type CopyKey, type Language } from './i18n';
 
-type Tab = 'protocols' | 'execution' | 'sync' | 'admin';
+const OperationsPanel = lazy(() => import('./components/OperationsPanel'));
+const WorkflowPanel = lazy(() => import('./components/WorkflowPanel'));
+const MfaPanel = lazy(() => import('./components/MfaPanel'));
+const Scanner = lazy(() => import('./components/Scanner'));
+
+type Tab = 'protocols' | 'execution' | 'operations' | 'workflows' | 'sync' | 'admin';
 type LoginMode = 'online' | 'offline';
 type Outstanding = OutboxRecord & { event: SyncEvent };
+
+const DEFAULT_TRANSITIONS: Record<string, string[]> = {
+  draft: ['in_review', 'rejected'],
+  in_review: ['approved', 'rejected', 'draft'],
+  approved: ['in_progress', 'rejected'],
+  in_progress: ['suspended', 'results_review'],
+  suspended: ['in_progress', 'rejected'],
+  results_review: ['report_draft', 'in_progress', 'rejected'],
+  report_draft: ['report_review', 'results_review'],
+  report_review: ['closed', 'report_draft', 'rejected'],
+  rejected: ['draft'],
+  closed: [],
+};
 
 function deviceIdentifier(): string {
   const key = 'qserve.device.id';
@@ -19,32 +37,6 @@ function deviceIdentifier(): string {
   const value = `device-${crypto.randomUUID()}`;
   localStorage.setItem(key, value);
   return value;
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    if (error.body && typeof error.body === 'object' && 'detail' in error.body) {
-      const detail = (error.body as { detail: unknown }).detail;
-      return typeof detail === 'string' ? detail : JSON.stringify(detail);
-    }
-    return `API ${error.status}`;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-function saveBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function displayDate(value: string | null | undefined, language: Language): string {
-  if (!value) return '—';
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(language === 'fr' ? 'fr-FR' : 'en-GB');
 }
 
 export default function App() {
@@ -86,9 +78,11 @@ export default function App() {
   const [showCreate, setShowCreate] = useState(false);
   const [sites, setSites] = useState<Site[]>([]);
   const [templates, setTemplates] = useState<Template[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
   const [assets, setAssets] = useState<Asset[]>([]);
-  const [newProtocol, setNewProtocol] = useState({ siteId: '', templateId: '', assetId: '', code: '', months: '12' });
+  const [newProtocol, setNewProtocol] = useState({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '12' });
   const [reportConclusion, setReportConclusion] = useState('');
+  const [reports, setReports] = useState<Report[]>([]);
   const [reportId, setReportId] = useState('');
   const [signaturePassword, setSignaturePassword] = useState('');
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
@@ -206,6 +200,12 @@ export default function App() {
     setValues(initialValues);
     setExecutionStatus(await db.getLocalStatus(user.id, session.deviceId, protocolId, signed.payload.protocol.status));
     setReportId('');
+    setReports([]);
+    if (online) {
+      const reportList = await session.authorized((token) => apiRequest<Report[]>(session.baseUrl, `/api/reports/protocols/${protocolId}`, token));
+      setReports(reportList);
+      setReportId(reportList[0]?.id ?? '');
+    }
     setTab('execution');
   }
 
@@ -304,6 +304,7 @@ export default function App() {
         password: signaturePassword || undefined,
         mfa_code: mfaCode || undefined,
       }));
+      setExecutionStatus(target);
       setSignaturePassword('');
       setMfaCode('');
       setStatusReason('');
@@ -317,6 +318,8 @@ export default function App() {
     await perform(async () => {
       const report = await session.authorized((token) => apiRequest<Report>(session.baseUrl, `/api/reports/protocols/${selected.payload.protocol.id}`, token, 'POST', { language, conclusion: reportConclusion }));
       setReportId(report.id);
+      setExecutionStatus('report_review');
+      setReports((current) => [report, ...current.filter((item) => item.id !== report.id)]);
       setMessage(`${t('report')} ${report.id}`);
       await refresh();
     });
@@ -332,12 +335,14 @@ export default function App() {
 
   async function openCreate(): Promise<void> {
     await perform(async () => {
-      const [siteList, templateList] = await Promise.all([
+      const [siteList, templateList, workflowList] = await Promise.all([
         session.authorized((token) => apiRequest<Site[]>(session.baseUrl, '/api/sites', token)),
         session.authorized((token) => apiRequest<Template[]>(session.baseUrl, '/api/templates', token)),
+        session.authorized((token) => apiRequest<WorkflowDefinition[]>(session.baseUrl, '/api/workflows', token)),
       ]);
       setSites(siteList);
       setTemplates(templateList);
+      setWorkflows(workflowList);
       setShowCreate(true);
     });
   }
@@ -356,11 +361,12 @@ export default function App() {
       await session.authorized((token) => apiRequest<Protocol>(session.baseUrl, '/api/protocols', token, 'POST', {
         template_id: newProtocol.templateId,
         asset_id: newProtocol.assetId,
+        workflow_id: newProtocol.workflowId || undefined,
         code: newProtocol.code || undefined,
         requalification_months: Number(newProtocol.months) || null,
       }));
       setShowCreate(false);
-      setNewProtocol({ siteId: '', templateId: '', assetId: '', code: '', months: '12' });
+      setNewProtocol({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '12' });
       await refresh();
     });
   }
@@ -392,6 +398,11 @@ export default function App() {
     const query = search.trim().toLowerCase();
     return source.filter((protocol) => !query || `${protocol.code} ${protocol.domain} ${protocol.status} ${protocol.asset_id}`.toLowerCase().includes(query));
   }, [online, protocols, packages, search]);
+  const configuredTransitions = selected?.payload.protocol.workflow_snapshot?.transitions;
+  const configuredTargets = configuredTransitions && typeof configuredTransitions === 'object' && !Array.isArray(configuredTransitions) ? configuredTransitions[executionStatus] : null;
+  const onlineTargets = Array.isArray(configuredTargets)
+    ? configuredTargets.filter((target): target is string => typeof target === 'string')
+    : DEFAULT_TRANSITIONS[executionStatus] ?? [];
   const pendingCount = outbox.filter((item) => item.status === 'pending' || item.status === 'conflict').length + attachmentCount;
   const conflicts = outbox.filter((item) => item.status === 'conflict');
   const user = session.user;
@@ -426,6 +437,8 @@ export default function App() {
     <nav className="tabs" aria-label={t('dashboard')}>
       <button className={tab === 'protocols' ? 'active' : ''} onClick={() => setTab('protocols')}>{t('protocols')}</button>
       <button className={tab === 'execution' ? 'active' : ''} disabled={!selected} onClick={() => setTab('execution')}>{t('steps')}</button>
+      <button className={tab === 'operations' ? 'active' : ''} onClick={() => setTab('operations')}>{t('operations')}</button>
+      <button className={tab === 'workflows' ? 'active' : ''} onClick={() => setTab('workflows')}>{t('workflows')}</button>
       <button className={tab === 'sync' ? 'active' : ''} onClick={() => setTab('sync')}>{t('sync')} <span className="count">{pendingCount}</span></button>
       <button className={tab === 'admin' ? 'active' : ''} onClick={() => setTab('admin')}>{t('administration')}</button>
     </nav>
@@ -440,6 +453,7 @@ export default function App() {
           <h2>{t('created')}</h2>
           <label>{t('allSites')}<select value={newProtocol.siteId} onChange={(event) => void selectSite(event.target.value)} required><option value="">—</option>{sites.map((site) => <option key={site.id} value={site.id}>{site.code} — {site.name}</option>)}</select></label>
           <label>{t('template')}<select value={newProtocol.templateId} onChange={(event) => setNewProtocol((current) => ({ ...current, templateId: event.target.value }))} required><option value="">—</option>{templates.filter((template) => template.status === 'effective').map((template) => <option key={template.id} value={template.id}>{template.code} v{template.version}</option>)}</select></label>
+          <label>Workflow<select value={newProtocol.workflowId} onChange={(event) => setNewProtocol((current) => ({ ...current, workflowId: event.target.value }))}><option value="">—</option>{workflows.filter((workflow) => workflow.status === 'effective' && workflow.domain === templates.find((template) => template.id === newProtocol.templateId)?.domain && (workflow.site_id === null || workflow.site_id === newProtocol.siteId)).map((workflow) => <option key={workflow.id} value={workflow.id}>{workflow.code} v{workflow.version}</option>)}</select></label>
           <label>{t('asset')}<select value={newProtocol.assetId} onChange={(event) => setNewProtocol((current) => ({ ...current, assetId: event.target.value }))} required><option value="">—</option>{assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.code} — {asset.name}</option>)}</select></label>
           <label>{t('code')}<input value={newProtocol.code} onChange={(event) => setNewProtocol((current) => ({ ...current, code: event.target.value }))} /></label>
           <label>Requalification (months)<input type="number" min="1" max="120" value={newProtocol.months} onChange={(event) => setNewProtocol((current) => ({ ...current, months: event.target.value }))} /></label>
@@ -448,7 +462,7 @@ export default function App() {
         <div className="card-grid">
           {protocolRows.map((protocol) => {
             const signed = packages.find((item) => item.payload.protocol.id === protocol.id);
-            return <article className="protocol-card" key={protocol.id}><div className="card-title"><h2>{protocol.code}</h2><span className="badge">{protocol.status}</span></div><p>{t('asset')}: <strong>{protocol.asset_id}</strong></p><p className="muted">{protocol.domain} · v{protocol.version}</p><div className="button-row">{signed ? <button onClick={() => void openPackage(signed)}>{t('open')}</button> : <button onClick={() => void download(protocol.id, true)} disabled={!online}>{t('download')}</button>}{signed && online && <button className="secondary" onClick={() => void download(protocol.id)}>{t('refresh')}</button>}</div></article>;
+            return <article className="protocol-card" key={protocol.id}><div className="card-title"><h2>{protocol.code}</h2><span className="badge">{protocol.status}</span></div><p>{t('asset')}: <strong>{protocol.asset_id}</strong></p><p className="muted">{protocol.domain} · v{protocol.version}</p><div className="button-row">{signed ? <button onClick={() => void perform(() => openPackage(signed))}>{t('open')}</button> : <button onClick={() => void download(protocol.id, true)} disabled={!online}>{t('download')}</button>}{signed && online && <button className="secondary" onClick={() => void download(protocol.id)}>{t('refresh')}</button>}</div></article>;
           })}
         </div>
         {protocolRows.length === 0 && <p className="empty">{t('noProtocols')}</p>}
@@ -469,11 +483,13 @@ export default function App() {
           </article>;
         })}</div>
         <form className="panel" onSubmit={(event) => { event.preventDefault(); void addDeviation(); }}><h2>{t('deviation')}</h2><div className="form-grid"><label>{t('steps')}<select value={deviation.stepKey} onChange={(event) => setDeviation((current) => ({ ...current, stepKey: event.target.value }))}><option value="">—</option>{selected.payload.protocol.content.steps.map((step) => <option key={step.key} value={step.key}>{step.labels[language]}</option>)}</select></label><label>{t('externalReference')}<input value={deviation.externalReference} onChange={(event) => setDeviation((current) => ({ ...current, externalReference: event.target.value }))} /></label><label className="wide">{t('description')}<textarea required minLength={3} value={deviation.description} onChange={(event) => setDeviation((current) => ({ ...current, description: event.target.value }))} /></label><label className="wide">{t('justification')}<textarea required minLength={3} value={deviation.justification} onChange={(event) => setDeviation((current) => ({ ...current, justification: event.target.value }))} /></label><label className="wide">{t('impact')}<textarea value={deviation.impact} onChange={(event) => setDeviation((current) => ({ ...current, impact: event.target.value }))} /></label></div><button type="submit">{t('addDeviation')}</button></form>
-        <div className="panel"><h2>{t('onlineActions')}</h2><p className="muted">{t('onlineOnly')}</p><div className="form-grid"><label>{t('signaturePassword')}<input type="password" value={signaturePassword} onChange={(event) => setSignaturePassword(event.target.value)} autoComplete="current-password" /></label><label>{t('mfaCode')}<input value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} autoComplete="one-time-code" placeholder={t('mfaHint')} /></label><label>{t('conclusion')}<textarea value={reportConclusion} onChange={(event) => setReportConclusion(event.target.value)} /></label><label>{t('report')} ID<input value={reportId} onChange={(event) => setReportId(event.target.value)} /></label></div><div className="button-row">{online && <><button className="secondary" onClick={() => void onlineStatus('in_review')}>{t('reviewResults')}</button><button className="secondary" onClick={() => void onlineStatus('approved')}>{t('approve')}</button><button className="secondary" onClick={() => void onlineStatus('report_draft')}>{t('report')}</button><button onClick={() => void generateReport()} disabled={!reportConclusion}>{t('generateReport')}</button><button className="secondary" onClick={() => void onlineStatus('closed')}>{t('closeProtocol')}</button><button className="secondary" onClick={() => void downloadReport('pdf')} disabled={!reportId}>{t('downloadReport')}</button><button className="secondary" onClick={() => void downloadReport('dossier')} disabled={!reportId}>{t('downloadDossier')}</button></>}</div></div>
+        <div className="panel"><h2>{t('onlineActions')}</h2><p className="muted">{t('onlineOnly')}</p><div className="form-grid"><label>{t('signaturePassword')}<input type="password" value={signaturePassword} onChange={(event) => setSignaturePassword(event.target.value)} autoComplete="current-password" /></label><label>{t('mfaCode')}<input value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} autoComplete="one-time-code" placeholder={t('mfaHint')} /></label><label>{t('conclusion')}<textarea value={reportConclusion} onChange={(event) => setReportConclusion(event.target.value)} /></label><label>{t('report')}<select value={reportId} onChange={(event) => setReportId(event.target.value)}><option value="">—</option>{reports.map((report) => <option key={report.id} value={report.id}>v{report.version} · {report.status} · {report.id}</option>)}</select></label></div><div className="button-row">{online && <>{onlineTargets.map((target) => <button key={target} className="secondary" onClick={() => void onlineStatus(target)}>{target}</button>)}<button onClick={() => void generateReport()} disabled={!reportConclusion || executionStatus !== 'report_draft'}>{t('generateReport')}</button><button className="secondary" onClick={() => void downloadReport('pdf')} disabled={!reportId}>{t('downloadReport')}</button><button className="secondary" onClick={() => void downloadReport('dossier')} disabled={!reportId}>{t('downloadDossier')}</button></>}</div></div>
       </section>}
+      {tab === 'operations' && <Suspense fallback={<p className="muted">Loading…</p>}><OperationsPanel session={session} online={online} language={language} protocolId={selected?.payload.protocol.id ?? null} /></Suspense>}
+      {tab === 'workflows' && <Suspense fallback={<p className="muted">Loading…</p>}><WorkflowPanel session={session} online={online} language={language} protocolId={selected?.payload.protocol.id ?? null} /></Suspense>}
       {tab === 'sync' && <section><div className="section-heading"><h1>{t('sync')}</h1><button onClick={() => void sync()} disabled={!online || conflicts.length > 0}>{t('syncNow')}</button></div><p className="muted">{pendingCount} {t('pending')} · {t('device')} {session.deviceId}</p><div className="panel"><h2>{t('conflicts')}</h2>{conflicts.length === 0 ? <p>—</p> : conflicts.map((record) => <div className="conflict" key={record.event.id}><strong>{record.event.entity_type}</strong><code>{record.event.id}</code><p className="muted">{t('version')} de base: {record.event.base_version}</p><div className="form-grid"><label>{t('currentVersion')}<input type="number" min="0" value={conflictVersions[record.event.id] ?? ''} onChange={(event) => setConflictVersions((current) => ({ ...current, [record.event.id]: event.target.value }))} /></label><label>{t('reason')}<input value={conflictReasons[record.event.id] ?? ''} onChange={(event) => setConflictReasons((current) => ({ ...current, [record.event.id]: event.target.value }))} /></label></div><div className="button-row"><button onClick={() => void resolve(record.event.id)}>{t('resolve')}</button><button className="secondary" onClick={() => void cancel(record.event.id)}>{t('cancel')}</button></div></div>)}</div><div className="panel"><h2>{t('event')}</h2>{outbox.length === 0 ? <p>—</p> : <ul>{outbox.map((record) => <li key={record.event.id}><span className={`badge ${record.status === 'conflict' ? 'danger' : 'warning'}`}>{record.status}</span> {record.event.entity_type} · {record.event.entity_id} · v{record.event.base_version}</li>)}</ul>}</div><div className="panel"><h2>{t('lastSync')}</h2>{receipts.length === 0 ? <p>{t('noReceipt')}</p> : receipts.map((receipt) => <div key={receipt.batch_id} className="receipt"><strong>{receipt.status}</strong><span>{displayDate(receipt.server_time, language)}</span><code>{receipt.batch_id}</code><span>{receipt.accepted_event_ids.length} ✓</span></div>)}</div></section>}
-      {tab === 'admin' && <section><div className="section-heading"><h1>{t('administration')}</h1><div className="button-row"><button className="secondary" onClick={() => void loadAudit()} disabled={!online}>{t('audit')}</button><button className="secondary" onClick={() => void verifyAudit()} disabled={!online}>{t('verifyAudit')}</button><button className="secondary" onClick={() => void exportAudit()} disabled={!online || !selected}>{t('exportAudit')}</button></div></div>{auditVerification && <p className="success">{auditVerification}</p>}<div className="panel"><h2>{t('audit')}</h2>{auditEvents.length === 0 ? <p>—</p> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Action</th><th>Entity</th><th>User</th><th>Hash</th></tr></thead><tbody>{auditEvents.map((event) => <tr key={event.id}><td>{displayDate(event.occurred_at, language)}</td><td>{event.action}</td><td>{event.entity_type}/{event.entity_id}</td><td>{event.user_id}</td><td><code>{event.hash.slice(0, 12)}…</code></td></tr>)}</tbody></table></div>}</div></section>}
+      {tab === 'admin' && <section><div className="section-heading"><h1>{t('administration')}</h1><div className="button-row"><button className="secondary" onClick={() => void loadAudit()} disabled={!online}>{t('audit')}</button><button className="secondary" onClick={() => void verifyAudit()} disabled={!online}>{t('verifyAudit')}</button><button className="secondary" onClick={() => void exportAudit()} disabled={!online || !selected}>{t('exportAudit')}</button></div></div>{auditVerification && <p className="success">{auditVerification}</p>}<div className="panel"><h2>{t('audit')}</h2>{auditEvents.length === 0 ? <p>—</p> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Action</th><th>Entity</th><th>User</th><th>Hash</th></tr></thead><tbody>{auditEvents.map((event) => <tr key={event.id}><td>{displayDate(event.occurred_at, language)}</td><td>{event.action}</td><td>{event.entity_type}/{event.entity_id}</td><td>{event.user_id}</td><td><code>{event.hash.slice(0, 12)}…</code></td></tr>)}</tbody></table></div>}</div><Suspense fallback={<p className="muted">Loading…</p>}><MfaPanel session={session} online={online} language={language} onVaultInvalidated={() => void logout()} /></Suspense></section>}
     </main>
-    {scanOpen && <Scanner hint={t('scanHint')} errorLabel={t('cameraError')} closeLabel={t('close')} onClose={() => setScanOpen(false)} onScan={(value) => { if (scanStep) setValues((current) => ({ ...current, [scanStep]: value })); else setSearch(value); }} />}
+    {scanOpen && <Suspense fallback={<p className="muted">Loading…</p>}><Scanner hint={t('scanHint')} errorLabel={t('cameraError')} closeLabel={t('close')} onClose={() => setScanOpen(false)} onScan={(value) => { if (scanStep) setValues((current) => ({ ...current, [scanStep]: value })); else setSearch(value); }} /></Suspense>}
   </div>;
 }

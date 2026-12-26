@@ -208,7 +208,7 @@ def export_requalification(
     authorize_any(context, "search.read")
     if site_id is not None:
         authorize(context, "search.read", site_id, domain)
-    dashboard = dashboard_data(db, context, site_id, domain, days)
+    dashboard = dashboard_data(db, context, site_id, domain, days, limit=None)
     rows: list[list[Any]] = []
     for kind in ("requalification", "calibration"):
         for asset in dashboard[kind]:

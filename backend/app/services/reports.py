@@ -213,11 +213,11 @@ def related_signatures(db: Session, protocol: Protocol, report: Report) -> list[
     related = {str(protocol.id), str(protocol.template_id), str(report.id)} | {
         str(item) for item in result_ids | deviation_ids
     }
-    return [
-        item
-        for item in db.scalars(select(Signature).order_by(Signature.signed_at))
-        if item.entity_id in related
-    ]
+    return list(
+        db.scalars(
+            select(Signature).where(Signature.entity_id.in_(related)).order_by(Signature.signed_at)
+        ).all()
+    )
 
 
 def render_report(db: Session, report: Report, final: bool) -> tuple[Path, str, str | None]:

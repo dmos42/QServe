@@ -72,6 +72,14 @@ export function apiRequest<T>(baseUrl: string, path: string, token: string, meth
   return request<T>(baseUrl, path, jsonInit(method, body, token));
 }
 
+export function formRequest<T>(baseUrl: string, path: string, token: string, form: FormData, method = 'POST'): Promise<T> {
+  return request<T>(baseUrl, path, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, 'X-Request-ID': crypto.randomUUID() },
+    body: form,
+  });
+}
+
 export async function downloadRequest(baseUrl: string, path: string, token: string): Promise<Blob> {
   let response: Response;
   try {

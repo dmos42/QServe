@@ -90,6 +90,10 @@ th { color: #94a3b8; }
 .scanner p { text-align: center; }
 ul { padding-left: 1.25rem; }
 li { margin: .35rem 0; }
+.data-preview { max-height: 28rem; overflow: auto; padding: 1rem; border: 1px solid #334155; border-radius: .5rem; background: #020617; color: #cbd5e1; font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-input { min-height: 24rem; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .82rem; }
+.mfa-qr { display: block; width: min(100%, 16rem); margin: 1rem auto; padding: .75rem; border-radius: .75rem; background: #fff; }
+.recovery-codes { margin-top: 1rem; padding: 1rem; border: 1px solid #a16207; border-radius: .75rem; background: #3b2d12; }
 @media (max-width: 700px) {
   .topbar, .section-heading { align-items: stretch; flex-direction: column; }
   .topbar-actions { justify-content: space-between; }

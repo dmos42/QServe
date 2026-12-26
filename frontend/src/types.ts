@@ -221,3 +221,121 @@ export interface EncryptedPayload {
   iv: string;
   data: string;
 }
+
+export interface WorkflowDefinition {
+  id: string;
+  code: string;
+  version: number;
+  domain: string;
+  site_id: string | null;
+  status: string;
+  definition: Record<string, JsonValue>;
+  content_hash: string;
+  created_by: string;
+  effective_at: string | null;
+  retired_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowTask {
+  id: string;
+  protocol_id: string;
+  stage: string;
+  step_key: string;
+  position: number;
+  assignee_id: string;
+  status: string;
+  mode: string;
+  delegable: boolean;
+  signature_required: boolean;
+  definition: Record<string, JsonValue>;
+  due_at: string | null;
+  completed_at: string | null;
+  completion_reason: string | null;
+  version: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DashboardData {
+  generated_at: string;
+  counts: {
+    assets: number;
+    protocols: number;
+    open_deviations: number;
+    requalification_due: number;
+    calibration_due: number;
+    by_status: Record<string, number>;
+  };
+  requalification: Asset[];
+  calibration: Asset[];
+  open_deviations: Array<Record<string, JsonValue>>;
+}
+
+export interface NotificationItem {
+  id: string;
+  user_id: string;
+  kind: string;
+  title: string;
+  body: string;
+  status: string;
+  dedupe_key: string | null;
+  created_at: string;
+  sent_at: string | null;
+  read_at: string | null;
+}
+
+export interface ImportBatch {
+  id: string;
+  original_name: string;
+  sha256: string;
+  kind: string;
+  mapping: Record<string, JsonValue>;
+  status: string;
+  total_rows: number;
+  success_count: number;
+  error_count: number;
+  report: Record<string, JsonValue>;
+  created_by: string;
+  created_at: string;
+}
+
+export interface RawDataSet {
+  id: string;
+  protocol_id: string;
+  result_id: string | null;
+  attachment_id: string;
+  format: string;
+  unit: string;
+  records_sha256: string;
+  record_count: number;
+  metadata: Record<string, JsonValue>;
+  created_by: string;
+  created_at: string;
+}
+
+export interface BackupRecord {
+  id: string;
+  kind: string;
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  status: string;
+  details: Record<string, JsonValue>;
+  created_by: string;
+  created_at: string;
+}
+
+export interface MfaStatus {
+  enabled: boolean;
+  recovery_codes_remaining: number;
+}
+
+export interface MfaEnrollment {
+  otpauth_url: string;
+  manual_secret: string;
+  qr_code_data_uri: string;
+  status: MfaStatus;
+}

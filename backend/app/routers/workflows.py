@@ -225,7 +225,7 @@ def list_tasks(
     tasks = db.scalars(
         select(WorkflowTask)
         .where(WorkflowTask.protocol_id == protocol.id)
-        .order_by(WorkflowTask.stage, WorkflowTask.created_at)
+        .order_by(WorkflowTask.stage, WorkflowTask.position, WorkflowTask.created_at)
     ).all()
     return [task_payload(task) for task in tasks]
 

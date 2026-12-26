@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
@@ -16,6 +17,20 @@ from app.services.reports import build_dossier, create_report, report_payload, v
 from app.services.workflow import change_status
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
+
+
+@router.get("/protocols/{protocol_id}")
+def list_protocol_reports(
+    protocol_id: UUID,
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> list[dict[str, Any]]:
+    protocol = get_protocol(db, protocol_id)
+    authorize(context, "report.read", protocol.site_id, protocol.domain)
+    reports = db.scalars(
+        select(Report).where(Report.protocol_id == protocol.id).order_by(Report.version.desc())
+    ).all()
+    return [report_payload(report) for report in reports]
 
 
 @router.post("/protocols/{protocol_id}", status_code=201)
