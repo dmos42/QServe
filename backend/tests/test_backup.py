@@ -33,8 +33,28 @@ def restore(env: Environment, content: bytes, sha256: str):
     )
 
 
-def test_signed_backup_and_end_of_life_archive(env: Environment) -> None:
+def test_backup_requires_maintenance_and_blocks_other_writes(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "maintenance_mode", False)
+    refused = env.client.post("/api/admin/backups", headers=env.headers("admin"))
+    assert refused.status_code == 409
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
+    created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
+    assert created.status_code == 201, created.text
+    blocked = env.client.post(
+        "/api/sites", json={"code": "BLOCKED", "name": "Blocked"}, headers=env.headers("admin")
+    )
+    assert blocked.status_code == 503
+    readable = env.client.get("/api/sites", headers=env.headers("admin"))
+    assert readable.status_code == 200
+
+
+def test_signed_backup_and_end_of_life_archive(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
     create_running_protocol(env)
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     assert created.status_code == 201, created.text
     payload = created.json()
@@ -68,6 +88,7 @@ def test_restore_rejects_manifest_tampering(
     env: Environment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     create_asset(env, code="EQ-TAMPER")
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     content = download(env, created.json()["id"])
     source = zipfile.ZipFile(io.BytesIO(content))
@@ -103,6 +124,7 @@ def test_sqlite_restore_recovers_previous_value(
     attachments.mkdir(parents=True, exist_ok=True)
     stored_file = attachments / "evidence.txt"
     stored_file.write_text("before backup", encoding="utf-8")
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     assert created.status_code == 201, created.text
     content = download(env, created.json()["id"])
@@ -136,6 +158,7 @@ def test_restore_rolls_back_database_and_storage_on_failure(
     attachments.mkdir(parents=True, exist_ok=True)
     stored_file = attachments / "evidence.txt"
     stored_file.write_text("before backup", encoding="utf-8")
+    monkeypatch.setattr(settings, "maintenance_mode", True)
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     content = download(env, created.json()["id"])
     stored = env.db.scalar(select(Asset).where(Asset.code == "EQ-ROLLBACK"))
@@ -175,6 +198,7 @@ def test_restore_rejects_files_missing_from_signed_manifest(
     env: Environment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     create_asset(env, code="EQ-EXTRA")
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     content = download(env, created.json()["id"])
     source = zipfile.ZipFile(io.BytesIO(content))

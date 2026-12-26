@@ -23,12 +23,18 @@ from app.services.rate_limit import authenticated_rate_limit
 router = APIRouter(prefix="/api/admin", tags=["backup"])
 
 
+def require_maintenance() -> None:
+    if not get_settings().maintenance_mode:
+        raise HTTPException(status_code=409, detail="Maintenance mode is required")
+
+
 @router.post("/backups", status_code=201)
 def create_backup_route(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize(context, "backup.admin")
+    require_maintenance()
     return backup_payload(build_backup(db, context, "backup"))
 
 
@@ -38,6 +44,7 @@ def create_archive_route(
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize(context, "archive.admin")
+    require_maintenance()
     return backup_payload(build_backup(db, context, "archive"))
 
 
@@ -87,8 +94,7 @@ async def restore_backup_route(
 ) -> dict[str, Any]:
     authorize(context, "backup.restore")
     settings = get_settings()
-    if not settings.maintenance_mode:
-        raise HTTPException(status_code=409, detail="Maintenance mode is required")
+    require_maintenance()
     if confirmation != "RESTORE":
         raise HTTPException(status_code=422, detail="Restore confirmation does not match")
     temporary = settings.storage_path / "tmp" / f"{uuid4().hex}.restore-upload"

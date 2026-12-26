@@ -223,6 +223,8 @@ def create_backup(db: Session, context: AuthContext, kind: str = "backup") -> Ba
     if kind not in {"backup", "archive"}:
         raise ValueError("Unsupported backup kind")
     settings = get_settings()
+    if not settings.maintenance_mode:
+        raise RuntimeError("Maintenance mode is required")
     valid, event_count = verify_audit_chain(db)
     if not valid:
         raise RuntimeError("Audit chain verification failed; backup refused")

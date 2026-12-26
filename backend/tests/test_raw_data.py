@@ -2,8 +2,10 @@ import io
 import json
 import zipfile
 
+import pytest
 from sqlalchemy import select
 
+from app.config import get_settings
 from app.models import RawDataSet
 from tests.conftest import Environment, create_running_protocol
 
@@ -28,7 +30,9 @@ def upload(
     )
 
 
-def test_csv_raw_data_is_normalized_linked_and_paginated(env: Environment) -> None:
+def test_csv_raw_data_is_normalized_linked_and_paginated(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
     protocol, _ = create_running_protocol(env)
     result = env.client.post(
         f"/api/protocols/{protocol['id']}/results",
@@ -63,6 +67,7 @@ def test_csv_raw_data_is_normalized_linked_and_paginated(env: Environment) -> No
     )
     assert source.status_code == 200
     assert source.content == data
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     backup = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     assert backup.status_code == 201, backup.text
     content = env.client.get(

@@ -34,6 +34,13 @@ from app.routers import (
 from app.services.execution import VersionConflict
 
 settings = get_settings()
+MAINTENANCE_WRITE_ENDPOINTS = {
+    "/api/auth/login",
+    "/api/auth/refresh",
+    "/api/admin/backups",
+    "/api/admin/archive",
+    "/api/admin/restore",
+}
 
 
 @asynccontextmanager
@@ -76,7 +83,14 @@ app.add_middleware(
 async def security_context(request: Request, call_next: RequestResponseEndpoint) -> Response:
     request_id = request.headers.get("X-Request-ID", str(uuid4()))
     request.state.request_id = request_id
-    response = await call_next(request)
+    maintenance_write = request.method not in {"GET", "HEAD", "OPTIONS"} and (
+        request.url.path not in MAINTENANCE_WRITE_ENDPOINTS
+    )
+    response: Response
+    if settings.maintenance_mode and maintenance_write:
+        response = JSONResponse(status_code=503, content={"detail": "Maintenance mode active"})
+    else:
+        response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
