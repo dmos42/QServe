@@ -36,9 +36,25 @@ function assertPackage(session: SessionManager, signed: SignedPackage, protocolI
   }
 }
 
+function assertCurrentGrant(session: SessionManager): void {
+  const grant = session.grant;
+  if (!grant) throw new Error('Offline grant required');
+  const user = session.requireUser();
+  const publicKey = session.keyFor(grant.payload.key_id);
+  if (!verifySignedPayload(publicKey.value, grant.payload, grant.signature)) throw new Error('Invalid offline grant signature');
+  if (grant.payload.user.id !== user.id || grant.payload.user.username !== user.username || grant.payload.device_id !== session.deviceId) throw new Error('Offline grant scope mismatch');
+  if (grant.payload.offline_allowed === false || user.mfa_enabled) throw new Error('Offline access is disabled for this account; use online MFA login');
+  if (Date.parse(grant.payload.expires_at) <= Date.now()) throw new Error('Offline grant expired');
+}
+
+function assertOfflineAccess(session: SessionManager, signed: SignedPackage, protocolId?: string): void {
+  assertPackage(session, signed, protocolId);
+  assertCurrentGrant(session);
+}
+
 export async function downloadProtocol(session: SessionManager, db: QServeDatabase, protocolId: string): Promise<SignedPackage> {
   const signed = await session.authorized((token) => packageRequest(session.baseUrl, token, protocolId, session.deviceId));
-  assertPackage(session, signed, protocolId);
+  assertOfflineAccess(session, signed, protocolId);
   const expired = signed.payload.instruments.filter((instrument) => !instrument.attributes.calibration_not_required && (!instrument.calibration_valid_until || Date.parse(instrument.calibration_valid_until) <= Date.now()));
   if (expired.length > 0 && signed.payload.protocol.content.instrument_policy !== 'warning') throw new Error(`Expired calibration: ${expired.map((item) => item.code).join(', ')}`);
   await db.savePackage(session.requireKey(), session.requireUser().id, session.deviceId, signed);
@@ -47,7 +63,7 @@ export async function downloadProtocol(session: SessionManager, db: QServeDataba
 
 export async function storedProtocols(session: SessionManager, db: QServeDatabase): Promise<SignedPackage[]> {
   const packages = await db.listPackages(session.requireKey(), session.requireUser().id, session.deviceId);
-  for (const signed of packages) assertPackage(session, signed);
+  for (const signed of packages) assertOfflineAccess(session, signed);
   return packages;
 }
 
@@ -56,6 +72,7 @@ async function localStatus(session: SessionManager, db: QServeDatabase, signed: 
 }
 
 export async function changeProtocolStatus(session: SessionManager, db: QServeDatabase, signed: SignedPackage, target: 'in_progress' | 'suspended' | 'results_review', reason?: string): Promise<SyncEvent> {
+  assertOfflineAccess(session, signed);
   const user = session.requireUser();
   const key = session.requireKey();
   const previousHash = await db.getChainHash(user.id, session.deviceId);
@@ -75,6 +92,7 @@ export async function changeProtocolStatus(session: SessionManager, db: QServeDa
 }
 
 export async function saveResult(session: SessionManager, db: QServeDatabase, signed: SignedPackage, step: ProtocolStep, value: JsonValue, correctionReason?: string): Promise<{ event: SyncEvent; result: LocalResult }> {
+  assertOfflineAccess(session, signed);
   const user = session.requireUser();
   const key = session.requireKey();
   const status = await localStatus(session, db, signed);
@@ -121,6 +139,7 @@ export async function saveResult(session: SessionManager, db: QServeDatabase, si
 }
 
 export async function createDeviation(session: SessionManager, db: QServeDatabase, signed: SignedPackage, input: { stepKey?: string; description: string; justification: string; impact: Record<string, JsonValue>; externalReference?: string }): Promise<SyncEvent> {
+  assertOfflineAccess(session, signed);
   const user = session.requireUser();
   const key = session.requireKey();
   const status = await localStatus(session, db, signed);
@@ -147,6 +166,7 @@ export async function createDeviation(session: SessionManager, db: QServeDatabas
 }
 
 export async function saveAttachment(session: SessionManager, db: QServeDatabase, protocolId: string, resultEventId: string, file: File): Promise<void> {
+  assertCurrentGrant(session);
   if (file.size > 25 * 1024 * 1024) throw new Error('File too large');
   const bytes = new Uint8Array(await file.arrayBuffer());
   await db.saveAttachment(session.requireKey(), session.requireUser().id, session.deviceId, {

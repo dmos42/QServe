@@ -1,11 +1,11 @@
 import { ed25519 } from '@noble/curves/ed25519';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Protocol, PublicKey, SignedPackage, SyncEvent, SyncReceipt, User } from '../src/types';
+import type { OfflineGrant, Protocol, PublicKey, SignedPackage, SyncEvent, SyncReceipt, User } from '../src/types';
 import { canonicalize, ZERO_HASH } from '../src/lib/canonical';
 import { bytesToBase64, deriveVaultKey, publicKeyId } from '../src/lib/crypto';
 import { QServeDatabase } from '../src/lib/db';
 import { SessionManager } from '../src/lib/session';
-import { changeProtocolStatus, downloadProtocol, resolveConflict, saveResult, synchronize } from '../src/lib/protocol';
+import { changeProtocolStatus, createDeviation, downloadProtocol, resolveConflict, saveResult, synchronize } from '../src/lib/protocol';
 
 const privateKey = Uint8Array.from({ length: 32 }, (_, index) => index);
 const publicKey: PublicKey = {
@@ -38,6 +38,20 @@ function sign(payload: unknown): string {
   return bytesToBase64(ed25519.sign(new TextEncoder().encode(canonicalize(payload as never)), privateKey));
 }
 
+function grantWithExpiry(expiresAt: string): OfflineGrant {
+  const payload = {
+    grant_id: 'grant-1',
+    user,
+    device_id: 'device-1',
+    offline_allowed: true,
+    issued_at: '2025-01-01T00:00:00+00:00',
+    expires_at: expiresAt,
+    server_time: '2025-01-01T00:00:00+00:00',
+    key_id: publicKey.key_id,
+  };
+  return { payload, signature: sign(payload) };
+}
+
 function receiptFor(events: SyncEvent[], batchId: string, status: SyncReceipt['status'] = 'accepted'): SyncReceipt {
   const payload = {
     batch_id: batchId,
@@ -65,7 +79,9 @@ beforeEach(async () => {
   session.user = user;
   session.accessToken = 'access-token';
   session.refreshToken = 'refresh-token';
+  session.grant = grantWithExpiry('2999-01-01T00:00:00+00:00');
   session.publicKey = publicKey;
+  session.publicKeys = [publicKey];
   session.online = true;
   await db.setLocalStatus(user.id, session.deviceId, protocol.id, 'in_progress');
 });
@@ -170,5 +186,30 @@ describe('offline protocol workflow', () => {
     await expect(downloadProtocol(session, db, protocol.id)).resolves.toMatchObject({ payload: { key_id: oldPublic.key_id } });
     session.publicKeys = [publicKey];
     await expect(downloadProtocol(session, db, protocol.id)).rejects.toThrow('Unknown signing key');
+  });
+
+  it('rejects every new local mutation after grant expiration', async () => {
+    session.grant = grantWithExpiry('2000-01-01T00:00:00+00:00');
+
+    await expect(saveResult(session, db, signedPackage, step, 5)).rejects.toThrow('Offline grant expired');
+    await expect(changeProtocolStatus(session, db, signedPackage, 'suspended')).rejects.toThrow('Offline grant expired');
+    await expect(createDeviation(session, db, signedPackage, {
+      description: 'Expired grant deviation',
+      justification: 'Must not be written',
+      impact: {},
+    })).rejects.toThrow('Offline grant expired');
+    expect(await db.getOutbox(session.requireKey(), user.id, session.deviceId)).toHaveLength(0);
+  });
+
+  it('rejects local results when the signed package is expired', async () => {
+    const expired: SignedPackage = {
+      ...signedPackage,
+      payload: { ...signedPackage.payload, expires_at: '2000-01-01T00:00:00+00:00' },
+      signature: '',
+    };
+    expired.signature = sign(expired.payload);
+
+    await expect(saveResult(session, db, expired, step, 5)).rejects.toThrow('Package expired');
+    expect(await db.getOutbox(session.requireKey(), user.id, session.deviceId)).toHaveLength(0);
   });
 });
