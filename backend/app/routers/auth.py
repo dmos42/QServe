@@ -1,0 +1,233 @@
+from datetime import timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload
+
+from app.audit import record_audit
+from app.db import get_db
+from app.dependencies import AuthContext, get_auth_context
+from app.models import AuthSession, OfflineGrant, User, UserRole, utcnow
+from app.schemas import LoginRequest, RefreshRequest, user_payload
+from app.security import as_utc, new_token, token_digest, user_can_authenticate, verify_password
+from app.services.signing import SigningService, get_signing_service
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def issue_grant(db: Session, user: User, device_id: str, signer: SigningService) -> dict[str, Any]:
+    now = utcnow()
+    from app.config import get_settings
+
+    settings = get_settings()
+    grant = OfflineGrant(
+        user_id=user.id,
+        device_id=device_id,
+        issued_at=now,
+        expires_at=now + timedelta(hours=settings.offline_grant_hours),
+        payload={},
+        signature="",
+    )
+    db.add(grant)
+    db.flush()
+    payload = {
+        "grant_id": str(grant.id),
+        "user": user_payload(user),
+        "device_id": device_id,
+        "issued_at": grant.issued_at.isoformat(),
+        "expires_at": grant.expires_at.isoformat(),
+        "server_time": now.isoformat(),
+        "key_id": signer.key_id(),
+    }
+    grant.payload = payload
+    grant.signature = signer.sign_value(payload)
+    return {"payload": payload, "signature": grant.signature}
+
+
+def create_session(
+    db: Session, user: User, device_id: str, rotated_from: AuthSession | None = None
+) -> tuple[AuthSession, str, str]:
+    from app.config import get_settings
+
+    settings = get_settings()
+    access_token = new_token()
+    refresh_token = new_token()
+    now = utcnow()
+    session = AuthSession(
+        user_id=user.id,
+        device_id=device_id,
+        access_token_hash=token_digest(access_token),
+        refresh_token_hash=token_digest(refresh_token),
+        access_expires_at=now + timedelta(minutes=settings.access_token_minutes),
+        refresh_expires_at=now + timedelta(days=settings.refresh_token_days),
+        rotated_from=rotated_from.id if rotated_from else None,
+        created_at=now,
+        last_used_at=now,
+    )
+    db.add(session)
+    return session, access_token, refresh_token
+
+
+@router.post("/login")
+def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    from app.config import get_settings
+
+    settings = get_settings()
+    username = payload.username.strip().lower()
+    user = db.scalar(
+        select(User)
+        .options(joinedload(User.roles).joinedload(UserRole.role))
+        .where(User.username == username)
+    )
+    if user is not None and user.locked_until is not None and as_utc(user.locked_until) > utcnow():
+        raise HTTPException(status_code=423, detail="Account temporarily locked")
+    valid = (
+        user is not None
+        and verify_password(user.password_hash, payload.password)
+        and user_can_authenticate(user)
+    )
+    if not valid:
+        if user is not None:
+            user.failed_login_count += 1
+            if user.failed_login_count >= settings.max_login_failures:
+                user.locked_until = utcnow() + timedelta(minutes=settings.login_lock_minutes)
+            record_audit(
+                db,
+                "auth.login.failed",
+                "user",
+                user.id,
+                user.id,
+                request_id=getattr(request.state, "request_id", ""),
+                device_id=payload.device_id,
+            )
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    assert user is not None
+    user.failed_login_count = 0
+    user.locked_until = None
+    session, access_token, refresh_token = create_session(db, user, payload.device_id)
+    db.flush()
+    signer = get_signing_service()
+    grant = issue_grant(db, user, payload.device_id, signer)
+    record_audit(
+        db,
+        "auth.login.succeeded",
+        "user",
+        user.id,
+        user.id,
+        request_id=getattr(request.state, "request_id", ""),
+        device_id=payload.device_id,
+    )
+    record_audit(
+        db,
+        "offline_grant.issued",
+        "offline_grant",
+        grant["payload"]["grant_id"],
+        user.id,
+        new_value={"expires_at": grant["payload"]["expires_at"]},
+        request_id=getattr(request.state, "request_id", ""),
+        device_id=payload.device_id,
+    )
+    db.commit()
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "expires_in": settings.access_token_minutes * 60,
+        "user": user_payload(user),
+        "offline_grant": grant,
+        "server_time": utcnow().isoformat(),
+        "public_key": {
+            "algorithm": "Ed25519",
+            "key_id": signer.key_id(),
+            "value": signer.public_key_base64(),
+        },
+    }
+
+
+@router.post("/refresh")
+def refresh(
+    payload: RefreshRequest, request: Request, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    session = db.scalar(
+        select(AuthSession)
+        .options(joinedload(AuthSession.user).joinedload(User.roles).joinedload(UserRole.role))
+        .where(
+            AuthSession.refresh_token_hash == token_digest(payload.refresh_token),
+            AuthSession.device_id == payload.device_id,
+            AuthSession.revoked_at.is_(None),
+        )
+    )
+    if (
+        session is None
+        or as_utc(session.refresh_expires_at) <= utcnow()
+        or not user_can_authenticate(session.user)
+    ):
+        raise HTTPException(status_code=401, detail="Refresh session expired")
+    session.revoked_at = utcnow()
+    new_session, access_token, refresh_token = create_session(
+        db, session.user, payload.device_id, session
+    )
+    db.flush()
+    for existing_grant in db.scalars(
+        select(OfflineGrant).where(
+            OfflineGrant.user_id == session.user.id,
+            OfflineGrant.device_id == payload.device_id,
+            OfflineGrant.revoked_at.is_(None),
+        )
+    ):
+        existing_grant.revoked_at = utcnow()
+    signer = get_signing_service()
+    rotated_grant = issue_grant(db, session.user, payload.device_id, signer)
+    record_audit(
+        db,
+        "auth.session.rotated",
+        "auth_session",
+        new_session.id,
+        session.user.id,
+        request_id=getattr(request.state, "request_id", ""),
+        device_id=payload.device_id,
+    )
+    db.commit()
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "expires_in": 900,
+        "user": user_payload(session.user),
+        "offline_grant": rotated_grant,
+        "public_key": {
+            "algorithm": "Ed25519",
+            "key_id": signer.key_id(),
+            "value": signer.public_key_base64(),
+        },
+    }
+
+
+@router.get("/me")
+def me(context: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    return user_payload(context.user)
+
+
+@router.post("/logout", status_code=204)
+def logout(context: AuthContext = Depends(get_auth_context), db: Session = Depends(get_db)) -> None:
+    context.session.revoked_at = utcnow()
+    for grant in db.scalars(
+        select(OfflineGrant).where(
+            OfflineGrant.user_id == context.user.id,
+            OfflineGrant.device_id == context.session.device_id,
+            OfflineGrant.revoked_at.is_(None),
+        )
+    ):
+        grant.revoked_at = utcnow()
+    record_audit(
+        db,
+        "auth.logout",
+        "auth_session",
+        context.session.id,
+        context.user.id,
+        request_id=context.request_id,
+        device_id=context.session.device_id,
+    )
+    db.commit()

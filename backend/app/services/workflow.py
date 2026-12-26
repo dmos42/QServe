@@ -1,0 +1,148 @@
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.dependencies import AuthContext, authorize
+from app.models import (
+    Deviation,
+    DeviationStatus,
+    Protocol,
+    ProtocolResult,
+    ProtocolStatus,
+    Signature,
+)
+
+TRANSITIONS: dict[ProtocolStatus, set[ProtocolStatus]] = {
+    ProtocolStatus.DRAFT: {ProtocolStatus.IN_REVIEW, ProtocolStatus.REJECTED},
+    ProtocolStatus.IN_REVIEW: {
+        ProtocolStatus.APPROVED,
+        ProtocolStatus.REJECTED,
+        ProtocolStatus.DRAFT,
+    },
+    ProtocolStatus.APPROVED: {ProtocolStatus.IN_PROGRESS, ProtocolStatus.REJECTED},
+    ProtocolStatus.IN_PROGRESS: {ProtocolStatus.SUSPENDED, ProtocolStatus.RESULTS_REVIEW},
+    ProtocolStatus.SUSPENDED: {ProtocolStatus.IN_PROGRESS, ProtocolStatus.REJECTED},
+    ProtocolStatus.RESULTS_REVIEW: {
+        ProtocolStatus.REPORT_DRAFT,
+        ProtocolStatus.IN_PROGRESS,
+        ProtocolStatus.REJECTED,
+    },
+    ProtocolStatus.REPORT_DRAFT: {ProtocolStatus.REPORT_REVIEW, ProtocolStatus.RESULTS_REVIEW},
+    ProtocolStatus.REPORT_REVIEW: {
+        ProtocolStatus.CLOSED,
+        ProtocolStatus.REPORT_DRAFT,
+        ProtocolStatus.REJECTED,
+    },
+    ProtocolStatus.REJECTED: {ProtocolStatus.DRAFT},
+    ProtocolStatus.CLOSED: set(),
+}
+
+PERMISSIONS: dict[ProtocolStatus, str] = {
+    ProtocolStatus.IN_REVIEW: "protocol.review.submit",
+    ProtocolStatus.APPROVED: "quality.protocol.approve",
+    ProtocolStatus.IN_PROGRESS: "protocol.execute",
+    ProtocolStatus.SUSPENDED: "protocol.execute",
+    ProtocolStatus.RESULTS_REVIEW: "protocol.results.submit",
+    ProtocolStatus.REPORT_DRAFT: "protocol.results.review",
+    ProtocolStatus.REPORT_REVIEW: "report.submit",
+    ProtocolStatus.CLOSED: "quality.report.approve",
+    ProtocolStatus.REJECTED: "protocol.reject",
+    ProtocolStatus.DRAFT: "protocol.review.return",
+}
+
+
+def change_status(
+    db: Session,
+    protocol: Protocol,
+    target: ProtocolStatus,
+    context: AuthContext,
+    reason: str | None = None,
+) -> None:
+    current = ProtocolStatus(protocol.status)
+    if target not in TRANSITIONS[current]:
+        raise HTTPException(
+            status_code=409, detail=f"Transition {current.value} -> {target.value} forbidden"
+        )
+    authorize(context, PERMISSIONS[target], protocol.site_id, protocol.domain)
+    if (
+        target in {ProtocolStatus.APPROVED, ProtocolStatus.CLOSED}
+        and protocol.created_by == context.user.id
+    ):
+        raise HTTPException(status_code=403, detail="Creator cannot approve this record")
+    if target == ProtocolStatus.CLOSED:
+        assert_closeable(db, protocol)
+    if target in {ProtocolStatus.REJECTED, ProtocolStatus.SUSPENDED} and not (
+        reason and reason.strip()
+    ):
+        raise HTTPException(status_code=422, detail="A reason is required")
+    protocol.status = target
+    if target == ProtocolStatus.REJECTED:
+        protocol.version += 1
+    if target == ProtocolStatus.IN_PROGRESS and protocol.started_at is None:
+        from app.models import utcnow
+
+        protocol.started_at = utcnow()
+    if target == ProtocolStatus.SUSPENDED:
+        protocol.suspension_reason = reason
+    if target == ProtocolStatus.CLOSED:
+        from app.models import utcnow
+
+        protocol.closed_at = utcnow()
+    db.flush()
+
+
+def has_signature(
+    db: Session, entity_type: str, entity_id: object, meaning: str
+) -> Signature | None:
+    return db.scalar(
+        select(Signature).where(
+            Signature.entity_type == entity_type,
+            Signature.entity_id == str(entity_id),
+            Signature.meaning == meaning,
+        )
+    )
+
+
+def assert_closeable(db: Session, protocol: Protocol) -> None:
+    open_deviation = db.scalar(
+        select(Deviation.id)
+        .where(Deviation.protocol_id == protocol.id, Deviation.status == DeviationStatus.OPEN)
+        .limit(1)
+    )
+    if open_deviation is not None:
+        raise HTTPException(status_code=409, detail="Open deviation prevents closure")
+    steps = protocol.content.get("steps", [])
+    for step in steps:
+        result = db.scalar(
+            select(ProtocolResult)
+            .where(
+                ProtocolResult.protocol_id == protocol.id, ProtocolResult.step_key == step["key"]
+            )
+            .order_by(ProtocolResult.version.desc())
+            .limit(1)
+        )
+        if result is None or not result.is_complete:
+            raise HTTPException(status_code=409, detail=f"Step {step['key']} is incomplete")
+        if (
+            result.time_quality == "untrusted"
+            and has_signature(db, "result", result.id, "time_review") is None
+        ):
+            raise HTTPException(status_code=409, detail=f"Step {step['key']} requires time review")
+        if step.get("requires_second_operator"):
+            verification = has_signature(db, "result", result.id, "verification")
+            if verification is None or verification.signer_id == result.created_by:
+                raise HTTPException(
+                    status_code=409, detail=f"Step {step['key']} requires second operator"
+                )
+        if result.acceptance_status == "non_conformant":
+            approved = db.scalar(
+                select(Deviation.id).where(
+                    Deviation.protocol_id == protocol.id,
+                    Deviation.step_key == step["key"],
+                    Deviation.status == DeviationStatus.APPROVED,
+                )
+            )
+            if approved is None:
+                raise HTTPException(
+                    status_code=409, detail=f"Step {step['key']} requires an approved deviation"
+                )

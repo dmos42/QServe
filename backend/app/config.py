@@ -1,0 +1,47 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="QSERVE_", env_file=".env", extra="ignore")
+
+    environment: str = "development"
+    database_url: str = "sqlite:///./qserve.db"
+    storage_path: Path = Path("./var/storage")
+    public_base_url: str = "http://127.0.0.1:8000"
+    cors_origins: list[str] = [
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "https://localhost",
+        "capacitor://localhost",
+    ]
+    auto_create_tables: bool = True
+    access_token_minutes: int = 15
+    refresh_token_days: int = 7
+    offline_grant_hours: int = 168
+    max_login_failures: int = 5
+    login_lock_minutes: int = 15
+    max_upload_bytes: int = 25 * 1024 * 1024
+    time_drift_seconds: int = 300
+    signing_private_key: SecretStr | None = None
+    signing_private_key_file: Path | None = None
+    bootstrap_admin_password: SecretStr | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 25
+    smtp_from: str = "qserve@localhost"
+    docs_enabled: bool = True
+
+    def signing_key_bytes(self) -> bytes | None:
+        if self.signing_private_key_file is not None:
+            return self.signing_private_key_file.read_bytes().strip()
+        if self.signing_private_key is not None:
+            return self.signing_private_key.get_secret_value().encode()
+        return None
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

@@ -1,0 +1,99 @@
+import os
+
+from sqlalchemy import select
+
+from app.db import Base, SessionLocal, engine
+from app.models import Role, Site, User, UserRole
+from app.security import hash_password
+
+ROLE_PERMISSIONS = {
+    "admin": ["*"],
+    "aq": [
+        "quality.*",
+        "asset.read",
+        "template.read",
+        "protocol.read",
+        "report.read",
+        "audit.read",
+        "inspection.read",
+        "search.read",
+        "notification.read",
+    ],
+    "redacteur": [
+        "asset.read",
+        "asset.create",
+        "template.create",
+        "template.read",
+        "template.review.submit",
+        "protocol.create",
+        "protocol.read",
+        "protocol.review.submit",
+        "protocol.results.submit",
+        "report.submit",
+        "report.read",
+        "search.read",
+        "import.create",
+    ],
+    "executant": [
+        "asset.read",
+        "protocol.read",
+        "protocol.execute",
+        "protocol.results.submit",
+        "deviation.create",
+        "attachment.create",
+        "sync.create",
+        "report.read",
+        "notification.read",
+    ],
+    "relecteur": [
+        "asset.read",
+        "template.read",
+        "protocol.read",
+        "protocol.results.review",
+        "report.read",
+        "audit.read",
+        "notification.read",
+    ],
+    "auditeur": [
+        "inspection.read",
+        "asset.read",
+        "protocol.read",
+        "report.read",
+        "audit.read",
+        "search.read",
+    ],
+}
+
+
+def bootstrap() -> None:
+    Base.metadata.create_all(engine)
+    with SessionLocal() as db:
+        if db.scalar(select(Role.id).limit(1)) is None:
+            for name, permissions in ROLE_PERMISSIONS.items():
+                db.add(Role(name=name, permissions=permissions))
+        site = db.scalar(select(Site).where(Site.code == "DEFAULT"))
+        if site is None:
+            site = Site(code="DEFAULT", name="Default site")
+            db.add(site)
+        db.flush()
+        admin = db.scalar(select(User).where(User.username == "admin"))
+        if admin is None:
+            password = os.environ.get("QSERVE_BOOTSTRAP_ADMIN_PASSWORD")
+            if not password:
+                raise RuntimeError("QSERVE_BOOTSTRAP_ADMIN_PASSWORD is required")
+            admin = User(
+                username="admin",
+                display_name="Administrator",
+                password_hash=hash_password(password),
+            )
+            db.add(admin)
+            db.flush()
+        admin_role = db.scalar(select(Role).where(Role.name == "admin"))
+        assert admin_role is not None
+        if not admin.roles:
+            db.add(UserRole(user_id=admin.id, role_id=admin_role.id))
+        db.commit()
+
+
+if __name__ == "__main__":
+    bootstrap()
