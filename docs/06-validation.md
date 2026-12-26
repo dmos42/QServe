@@ -1,6 +1,6 @@
 # Plan et rapport de validation GAMP 5 / CSA
 
-- Version : 0.3
+- Version : 0.4
 - Date : 26 décembre 2026
 - Statut : **développement vérifié partiellement ; validation de production non approuvée**
 
@@ -20,14 +20,14 @@ Rejouer les tests automatisés avec des données contrôlées puis exécuter les
 
 | ID OQ | Scénario | Preuve automatique associée | Complément cible obligatoire |
 |---|---|---|---|
-| OQ-AUTH | Login, lockout, refresh, logout, RBAC, MFA | `test_auth.py`, `test_mfa.py`, `test_rate_limit.py` | Comptes externes, révocation et politique de mot de passe DSI. |
+| OQ-AUTH | Login, lockout, refresh, logout, RBAC, MFA | `test_auth.py`, `test_mfa.py`, `test_rate_limit.py`, `test_pagination.py` | Comptes externes, révocation et politique de mot de passe DSI. |
 | OQ-DATA | Critères, corrections, instruments, dérive horaire | `test_acceptance.py`, `test_workflow.py` | Protocoles IQ/OQ métiers approuvés. |
-| OQ-OFF | Package, offline, replay, conflit, pièce jointe | `test_sync.py`, tests Dexie et 7 E2E Playwright | Multi-jours, appareil partagé, WebView Android et interruption OS. |
+| OQ-OFF | Package, offline 168 h, révocation, replay, conflit, appareil partagé, pièce jointe | `test_sync.py`, `session.test.ts`, `protocol.test.ts`, tests Dexie et 13 E2E Playwright | Soak réel multi-jours, appareil partagé cible, WebView Android et interruption OS. |
 | OQ-WF | Workflows, tâches, délégation, signatures | `test_workflows.py`, `test_mfa.py` | Circuits de chaque site et séparation des personnes. |
 | OQ-IMP | Imports et données brutes | `test_imports.py`, `test_raw_data.py` | Fichiers réels anonymisés et loggers propriétaires. |
 | OQ-RPT | Écarts, PDF/A, inspection, audit | `test_reports.py`, `test_audit.py`, `test_operations.py` | Lecteur PDF/A archives et dossier d'inspection métier. |
 | OQ-BCP | Backup, restauration, rétention, maintenance | `test_backup.py`, `test_cli.py`, scénario PostgreSQL réel | Répétition sur la cible et exercice RPO/RTO chronométré. |
-| OQ-PERF | 120 utilisateurs et volumes H-MAX | Locust PostgreSQL, tests de concurrence | Multi-worker, soak, réseau dégradé et supervision DSI. |
+| OQ-PERF | 120 utilisateurs, volumes H-MAX et pagination au-delà de 500 objets | Locust PostgreSQL, tests de concurrence, `test_pagination.py` et E2E de chargement progressif | Multi-worker, soak, réseau dégradé et supervision DSI. |
 
 ### PQ — performance de l'usage prévu
 
@@ -39,21 +39,23 @@ Une approche CSA peut réduire la documentation des configurations de modèles/w
 
 ## 3. Preuves de développement disponibles
 
-- Backend : 69 tests passés, dont les tests réels PostgreSQL pour migrations, immuabilité et incrémentation atomique ; Ruff et mypy passent.
-- Frontend : 23 tests Vitest passent, ainsi que le typecheck TypeScript, le build PWA et `npm audit` sans vulnérabilité au niveau modéré.
-- E2E réel : 7 tests Playwright passés — Chromium, Firefox et WebKit hors ligne + smoke, et Chromium mobile responsive.
+- Backend : 77 tests collectés ; 75 passent et 2 tests PostgreSQL sont ignorés dans le sandbox sans base jetable. La CI exécute l'ensemble avec un vrai service PostgreSQL. Ruff et mypy passent.
+- Frontend : 30 tests Vitest passent, ainsi que le typecheck TypeScript, le build PWA et `npm audit` sans vulnérabilité au niveau modéré.
+- E2E réel : 13 tests Playwright passent — Chromium, Firefox et WebKit hors ligne, smoke, pagination et poste partagé, plus Chromium mobile responsive.
+- Hors ligne : expiration contrôlée à 167 h puis à 168 h, expiration distincte du package, refus de repli sur un ancien grant/package révoqué, blocage des nouvelles mutations expirées, isolation de deux coffres sur un appareil et effacement de l'espace React à la déconnexion.
 - Hors ligne E2E : rechargement PWA, déverrouillage, exécution, synchronisation, conflit/correction jusqu'à version serveur 3, interruption/réessai de pièce jointe et SHA-256 final.
+- RBAC et volumes : les listings de sites et les enfants d'assets respectent les scopes ; les quatre listes applicatives filtrent en SQL avant `offset`/`limit` et permettent d’atteindre les enregistrements au-delà de 500 sans changer le format tableau de l'API.
 - Charge jetable PostgreSQL : 4 sites, 120 utilisateurs, 2 000 assets, 2 000 protocoles ; dernier run 2 802 requêtes, 0 échec, p95 agrégée environ 3,0 s, maximum 6,668 s sur 4 CPU, worker unique. Ce run n'est pas une qualification de l'infrastructure de production.
 - Sauvegarde : les tests vérifient le refus hors maintenance, le blocage des autres écritures, les manifestes signés, les restaurations SQLite et les rollbacks. Un scénario réel sur base PostgreSQL 17 jetable a également réussi : backup signé, SHA-256, modification d'un asset, restauration API en maintenance, valeur restaurée et audit trail valide.
 - Audits : `pip-audit` sans vulnérabilité connue avec uniquement `CVE-2026-137940` ignoré ; ce CVE Pillow concerne `ImageMath` sur certains TIFF mode `I`, fonction non utilisée par QServe. `npm audit` : 0 vulnérabilité.
-- Android : configuration statique testée. Aucun APK/AAB n'a été construit dans le sandbox faute de JDK/SDK ; le job CI `assembleRelease` doit fournir la preuve de compilation, sans preuve device.
+- Android : configuration statique testée et job CI `assembleRelease` ayant produit un APK release non signé avec le SDK 36. Aucun JDK/SDK Android n'est disponible dans le sandbox et aucun test WebView/device/MDM n'a été exécuté ; l'APK non signé n'est pas un artefact de production.
 
 ## 4. Écarts ouverts empêchant une déclaration « prêt pour production »
 
 | ID | Écart / limite | Action et responsable |
 |---|---|---|
 | VAL-001 | Docker/Compose non exécutés dans le sandbox | Builder, scanner, installer et qualifier sur la cible — DSI/CSV. |
-| VAL-002 | Aucun test Android WebView/device | Exécuter le build CI puis OQ/PQ appareils/MDM — DSI/métiers/CSV. |
+| VAL-002 | APK non signé produit par la CI, mais aucun test Android WebView/device/MDM | Signer selon la procédure approuvée puis exécuter OQ/PQ appareils/MDM — DSI/métiers/CSV. |
 | VAL-003 | Restauration PostgreSQL réussie sur base jetable, mais RPO/RTO et infrastructure cible non chronométrés | Reproduire sur la cible avec stockage séparé et cibles approuvées — DSI/AQ. |
 | VAL-004 | Migration réelle et volumétries non fournies | Échantillons, réconciliation et reprise — propriétaires des données. |
 | VAL-005 | Multi-worker/soak et seuils de latence non approuvés | Test de performance cible — DSI/métiers. |

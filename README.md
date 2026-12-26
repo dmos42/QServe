@@ -58,7 +58,9 @@ make test-e2e      # Chromium, Firefox, WebKit et mobile Chromium avec vrai back
 make test-android  # nécessite JDK et SDK Android ; produit un APK release non signé
 ```
 
-La CI GitHub exécute aussi les tests avec un vrai service PostgreSQL et le build Android `assembleRelease`. Un artefact non signé n'est pas un artefact de production à distribuer.
+La CI GitHub exécute aussi les 77 tests backend avec un vrai service PostgreSQL et le build Android `assembleRelease`, avec un timeout borné par job. Un artefact non signé n'est pas un artefact de production à distribuer.
+
+Dernières preuves locales du 26/12/2026 : 75 tests backend passés et 2 tests PostgreSQL ignorés faute de base jetable, 30 tests Vitest et 13 tests Playwright passés. Les listings assets/protocoles/modèles/workflows acceptent `offset`/`limit` (500 par défaut, 500 maximum), filtrent le RBAC avant pagination et sont chargés par pages de 100 dans le client. Le hors ligne est testé à temps contrôlé jusqu'à 168 h, avec révocation sans repli et isolation des coffres sur appareil partagé.
 
 Pour PostgreSQL local, définir `QSERVE_TEST_POSTGRESQL_URL` avant `pytest backend/tests/test_postgresql.py`. Pour le test H-MAX, utiliser uniquement une base jetable avec `backend/loadtest/seed.py` et les confirmations documentées dans ce script.
 

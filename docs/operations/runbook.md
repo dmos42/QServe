@@ -1,6 +1,6 @@
 # Runbook d'exploitation privé QServe
 
-- Version : 0.3
+- Version : 0.4
 - Date : 26 décembre 2026
 - Statut : à qualifier et approuver par la DSI/AQ avant production
 
@@ -93,10 +93,17 @@ Les tests automatisés couvrent SQLite et les rollbacks. Un scénario PostgreSQL
 
 - Signing : ajouter l'ancienne clé dans `QSERVE_SIGNING_PREVIOUS_KEY_FILES`, déployer la nouvelle clé, vérifier les anciens paquets/backups puis retirer l'ancienne clé selon une durée approuvée. `test_key_rotation.py` couvre la vérification précédente.
 - MFA : aucune rotation à chaud de l'ancienne clé n'est implémentée. Prévoir ré-enrôlement/récupération et une fenêtre validée avant tout changement de `QSERVE_MFA_ENCRYPTION_KEY_FILE`.
-- Compte compromis : utiliser `/api/admin/users/{user_id}/revoke?reason=...` avec un compte habilité. Cela désactive le compte et révoque sessions/grants en ligne.
-- Limite : la révocation ne peut pas effacer les données déjà téléchargées sur un appareil hors ligne. Déclarer l'incident, récupérer l'appareil via MDM et appliquer la procédure de perte de device.
+- Compte compromis : utiliser `/api/admin/users/{user_id}/revoke?reason=...` avec un compte habilité. Cela désactive le compte et révoque sessions/grants. La synchronisation exige le dernier grant et le dernier package, sans repli sur une version antérieure révoquée.
+- Limite : la révocation ne peut pas effacer les données déjà téléchargées sur un appareil hors ligne. Le client bloque les nouvelles mutations après expiration, mais le stockage local doit être traité par MDM. Déclarer l'incident, récupérer l'appareil et appliquer la procédure de perte de device.
 - Conserver les `X-Request-ID`, horodatages UTC et empreintes dans le dossier d'incident sans journaliser tokens ni secrets.
 
 ## 8. Supervision et arrêt
 
 Surveiller health live/ready, connexions PostgreSQL, locks, espace volumes, échecs de backup, latence, erreurs 5xx, certificats et file de notifications. Les seuils et l'astreinte restent à approuver. Pour un arrêt, bloquer les écritures, attendre la fin des synchronisations, arrêter proxy/frontend/API dans cet ordre, puis préserver DB et volumes. Tout redémarrage est suivi d'un contrôle d'intégrité et de reprise hors ligne.
+
+## 9. Listes volumineuses et appareils partagés
+
+- `GET /api/assets`, `/api/protocols`, `/api/templates` et `/api/workflows` acceptent `offset >= 0` et `limit` entre 1 et 500, avec 500 par défaut et une réponse tableau inchangée. Le scope RBAC est appliqué en SQL avant la pagination et l'ordre est stable. Le client charge 100 éléments à la fois et déduplique par identifiant.
+- Les pages par offset ne constituent pas un snapshot : en cas d'écritures concurrentes, actualiser la liste ou utiliser l'export contrôlé pour une extraction figée. Surveiller les temps de réponse des offsets profonds et la volumétrie réelle.
+- Le grant et le package hors ligne ont une durée configurable, 168 heures par défaut. À expiration ou révocation, le serveur refuse la synchronisation et le client refuse les nouvelles mutations locales. Ne pas réduire cette durée sans analyser l'usage terrain et les fuseaux.
+- Sur un appareil partagé, imposer la déconnexion entre opérateurs. Elle efface le coffre et les données locales de l'utilisateur sortant ainsi que son espace React, tout en préservant les coffres des autres utilisateurs. Cela ne remplace ni le chiffrement MDM ni l'effacement à distance en cas de perte.

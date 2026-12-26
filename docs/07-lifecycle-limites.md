@@ -1,6 +1,6 @@
 # Formation, changements, revalidation et limites
 
-- Version : 0.3
+- Version : 0.4
 - Date : 26 décembre 2026
 - Statut : procédures à approuver et à rendre applicables dans le QMS
 
@@ -22,14 +22,16 @@ Revalider tout ou partie du système après changement majeur, défaut de donné
 
 | Limite | Impact | Contrôle requis |
 |---|---|---|
-| Révocation hors ligne | Un grant déjà téléchargé reste utilisable localement jusqu'à expiration ; les données locales ne sont pas effacées à distance | Durée de grant minimale acceptable, MDM, récupération d'appareil et gestion d'incident. |
+| Révocation hors ligne | Une révocation est appliquée à la prochaine synchronisation, mais les données déjà téléchargées ne sont pas effacées à distance ; le client bloque les nouvelles mutations après expiration | Durée de grant minimale acceptable, MDM, récupération d'appareil et gestion d'incident. |
+| Appareil partagé | Les coffres sont isolés par utilisateur/appareil et la déconnexion efface les données de l'utilisateur ainsi que son espace React, sans effacer les autres coffres | Déconnexion complète entre opérateurs, contrôle MDM et procédure de perte de device. |
+| Pagination par offset | Les pages ne forment pas un snapshot transactionnel ; des écritures concurrentes peuvent déplacer les éléments entre deux chargements | Ordre stable et déduplication côté client, refresh explicite, export contrôlé pour extraction figée ; pagination keyset à évaluer si ce résidu est inacceptable. |
 | Enrôlement MFA hors ligne | Non implémenté | Enrôlement en ligne uniquement et nouvelle authentification avant nouveau package selon politique. |
 | SSO OIDC/SAML/LDAP | Non implémenté ; login/mot de passe local et MFA TOTP disponibles | Décision DSI/AQ, provisionnement/révocation et contrôles compensatoires avant généralisation. |
 | Row-level security PostgreSQL | Non implémentée ; scopes applicatifs appliqués en SQL | Tests d'isolation, revue des rôles DB et moins de privilèges ; décision sur une défense en profondeur supplémentaire. |
 | Loggers propriétaires | Seuls les mappings CSV/JSON/XML documentés et testés sont couverts | Spécification par modèle, unités, fuseau, intégrité et validation métrologie. |
 | PDF/A et archives | PDF/A-3B généré, mais politique de conservation et incorporation des bruts non décidée | Validation archives/AQ par marché et durée applicable. |
 | Backup planifié | Supprimé du Compose pour éviter une copie à chaud incohérente | Fenêtre de maintenance contrôlée ; automatisation future par changement validé. |
-| Docker et Android | Artefacts présents mais non exécutés dans le sandbox | Preuves CI puis qualification infrastructure/appareils cibles. |
+| Docker et Android | Compose non exécuté dans le sandbox ; APK release non signé produit par la CI, sans test device | Qualification infrastructure/appareils cibles et signature contrôlée de l'artefact. |
 | Performance | Preuve sur 4 CPU et worker unique seulement | Seuils approuvés, multi-worker, soak, réseau dégradé et supervision. |
 | IA | Mistral 5 Flash utilisé seulement comme aide au développement | Revue humaine ; aucun appel IA dans le runtime de production. |
 
