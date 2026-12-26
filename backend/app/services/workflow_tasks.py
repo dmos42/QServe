@@ -14,6 +14,7 @@ from app.dependencies import AuthContext, user_has_permission
 from app.models import Protocol, ProtocolStatus, User, UserRole, WorkflowTask, utcnow
 from app.security import as_utc, user_can_authenticate
 from app.services.concurrency import lock_protocol
+from app.services.notifications import create_notification
 
 TASK_MODES = {"parallel", "sequential"}
 STATUSES = {item.value for item in ProtocolStatus}
@@ -225,6 +226,18 @@ def create_tasks_for_stage(
                 new_value=task_payload(task),
                 request_id=context.request_id,
                 site_id=protocol.site_id,
+            )
+            due = task.due_at.isoformat() if task.due_at else "—"
+            create_notification(
+                db,
+                assignee,
+                "workflow.task.assigned",
+                {"fr": "Nouvelle tâche de workflow", "en": "New workflow task"},
+                {
+                    "fr": f"{protocol.code} — {task.step_key} — échéance {due}.",
+                    "en": f"{protocol.code} — {task.step_key} — due {due}.",
+                },
+                f"workflow-task:{task.id}:assigned",
             )
     return created
 

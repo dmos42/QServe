@@ -37,6 +37,13 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+DEFAULT_ALERT_THRESHOLDS = (90, 30, 7)
+
+
+def alert_thresholds(value: list[int] | None = None) -> list[int]:
+    return list(value or DEFAULT_ALERT_THRESHOLDS)
+
+
 def enum_values(enum_class: type[Enum]) -> list[str]:
     return [str(item.value) for item in enum_class]
 
@@ -158,6 +165,9 @@ class Asset(Base):
     calibration_valid_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), index=True
     )
+    requalification_months: Mapped[int | None] = mapped_column(Integer)
+    risk_class: Mapped[str | None] = mapped_column(String(20))
+    alert_thresholds: Mapped[list[int]] = mapped_column(JSON, default=alert_thresholds)
     attributes: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     version: Mapped[int] = mapped_column(default=1)
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
@@ -235,6 +245,7 @@ class Protocol(Base):
     )
     version: Mapped[int] = mapped_column(default=1)
     content: Mapped[dict[str, Any]] = mapped_column(JSON)
+    prefill_values: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     content_hash: Mapped[str] = mapped_column(String(64))
     created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     current_step: Mapped[int] = mapped_column(default=0)
@@ -340,6 +351,7 @@ class Attachment(Base):
     created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    protocol: Mapped[Protocol | None] = relationship(foreign_keys=[protocol_id])
 
 
 class RawDataSet(Base):
@@ -359,6 +371,7 @@ class RawDataSet(Base):
     raw_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
     created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+    protocol: Mapped[Protocol] = relationship(foreign_keys=[protocol_id])
 
 
 class Deviation(Base):
@@ -381,6 +394,7 @@ class Deviation(Base):
     approved_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     rejection_reason: Mapped[str | None] = mapped_column(Text)
+    due_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow

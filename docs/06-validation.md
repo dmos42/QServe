@@ -1,6 +1,6 @@
 # Plan et rapport de validation GAMP 5 / CSA
 
-- Version : 0.5
+- Version : 0.6
 - Date : 26 décembre 2026
 - Statut : **développement vérifié partiellement ; validation de production non approuvée**
 
@@ -12,7 +12,7 @@ Le sponsor approuve l'usage et les moyens. Les métiers approuvent les protocole
 
 ### IQ — installation
 
-Sur l'infrastructure cible, enregistrer les versions OS, Docker/Compose, PostgreSQL, navigateurs, WebView/Android et MDM ; vérifier les images non root, réseaux, TLS, certificats, secrets, migrations `0001` à `0009_concurrency_hardening`, volumes, fuseaux/temps, relais SMTP interne et absence d'appels sortants. Exécuter les health checks et consigner les empreintes des images.
+Sur l'infrastructure cible, enregistrer les versions OS, Docker/Compose, PostgreSQL, navigateurs, WebView/Android et MDM ; vérifier les images non root, réseaux, TLS, certificats, secrets, migrations `0001` à `0012_alert_thresholds`, volumes, fuseaux/temps, relais SMTP interne et absence d'appels sortants. Exécuter les health checks et consigner les empreintes des images.
 
 ### OQ — fonctionnement
 
@@ -22,7 +22,7 @@ Rejouer les tests automatisés avec des données contrôlées puis exécuter les
 |---|---|---|---|
 | OQ-AUTH | Login, lockout, refresh, logout, RBAC, MFA | `test_auth.py`, `test_mfa.py`, `test_rate_limit.py`, `test_pagination.py` | Comptes externes, révocation et politique de mot de passe DSI. |
 | OQ-DATA | Critères, corrections, instruments, dérive horaire | `test_acceptance.py`, `test_workflow.py` | Protocoles IQ/OQ métiers approuvés. |
-| OQ-OFF | Package, offline 168 h, révocation, replay, conflit, appareil partagé, pièce jointe | `test_sync.py`, `session.test.ts`, `protocol.test.ts`, tests Dexie et 41 E2E Playwright | Soak réel multi-jours, appareil partagé cible, WebView Android et interruption OS. |
+| OQ-OFF | Package, offline 168 h, révocation, replay, conflit, appareil partagé, pièce jointe | `test_sync.py`, `session.test.ts`, `protocol.test.ts`, tests Dexie et 56 E2E Playwright | Soak réel multi-jours, appareil partagé cible, WebView Android et interruption OS. |
 | OQ-WF | Workflows, tâches, délégation, signatures | `test_workflows.py`, `test_mfa.py` | Circuits de chaque site et séparation des personnes. |
 | OQ-IMP | Imports et données brutes | `test_imports.py`, `test_raw_data.py` | Fichiers réels anonymisés et loggers propriétaires. |
 | OQ-RPT | Écarts, PDF/A, inspection, audit | `test_reports.py`, `test_audit.py`, `test_operations.py` | Lecteur PDF/A archives et dossier d'inspection métier. |
@@ -39,16 +39,17 @@ Une approche CSA peut réduire la documentation des configurations de modèles/w
 
 ## 3. Preuves de développement disponibles au 26/12/2026
 
-- Backend : **117 tests passent sans skip** avec `QSERVE_TEST_POSTGRESQL_URL` pointant sur une instance PostgreSQL 17 jetable en loopback. Ruff et mypy passent. Le seul warning est une dépréciation Starlette/httpx du fournisseur de tests.
-- Concurrence réelle : **9 tests PostgreSQL** couvrent transitions de protocole, signatures chaînées, création/complétion de tâches, versions et finalisation de rapports, ainsi que dispatch de notifications. Les verrous parent rechargent l'état avec `populate_existing`, la finalisation exige un rapport `draft`, et les contraintes d'unicité/`FOR UPDATE SKIP LOCKED` sont exercés avec des threads concurrents, pas simulés sur SQLite. Les deux courses ajoutées ont d'abord produit deux gagnants avant correction.
-- Frontend : **34 tests Vitest passent** dans 8 fichiers, ainsi que le typecheck TypeScript, le build PWA et `npm audit` à 0 vulnérabilité.
-- E2E réel : **41 tests Playwright passent** — 39 sur Chromium/Firefox/WebKit et 2 sur mobile Chromium. Ils couvrent offline, conflit/correction, reprise de pièce jointe, recherche globale, inbox, pagination des données brutes, rapports, scanner, traceability, accessibilité, pagination et poste partagé.
+- Backend : **137 tests passent sans skip**, dont **12 tests d'intégration sur PostgreSQL 17 jetable en loopback** via `QSERVE_TEST_POSTGRESQL_URL` ; les autres tests fonctionnels utilisent SQLite. Ruff et mypy passent. Le seul warning est une dépréciation Starlette/httpx du fournisseur de tests.
+- Concurrence réelle : **12 tests PostgreSQL**, dont huit scénarios atomiques/concurrents, couvrent rate limit, transitions de protocole, signatures chaînées, création/complétion de tâches, versions et finalisation de rapports, ainsi que dispatch de notifications. Les verrous parent rechargent l'état avec `populate_existing`, la finalisation exige un rapport `draft`, et les contraintes d'unicité/`FOR UPDATE SKIP LOCKED` sont exercés avec des threads concurrents, pas simulés sur SQLite. Les courses ajoutées ont d'abord produit deux gagnants avant correction.
+- Frontend : **37 tests Vitest passent** dans 9 fichiers, ainsi que le typecheck TypeScript, le build PWA et `npm audit` à 0 vulnérabilité.
+- E2E réel : **56 tests Playwright passent** — 54 sur Chromium/Firefox/WebKit et 2 sur mobile Chromium. Ils couvrent offline, conflit/correction, reprise de pièce jointe, recherche keyset, inbox, pagination des données brutes, édition des seuils d'alerte, filtres dashboard, rapports, scanner, traceability, accessibilité, pagination et poste partagé.
 - Acceptance online/offline : 56 expressions et 33 schémas/évaluations sont partagés entre Python et TypeScript. Les opérateurs inconnus, clés supplémentaires, bornes invalides et types incorrects sont refusés avec HTTP 422. La grammaire commune borne les nombres à 2^53−1, accepte seulement des digits de `round` à valeur entière et rejette les formes Python non supportées hors ligne, les échappements dépréciés et les surrogates Unicode isolés.
-- Différentiel rejouable : `make test-acceptance-differential` génère 966 cas déterministes et compare les résultats **canoniques** Python/TypeScript ; résultat final : **0 divergence**. Le même script est appelé par le job E2E de la CI.
+- Différentiel rejouable : `make test-acceptance-differential` génère 1001 cas déterministes et compare les résultats **canoniques** Python/TypeScript ; résultat final : **0 divergence**. Le même script est appelé par le job E2E de la CI.
 - Hors ligne : expiration contrôlée à 167 h puis à 168 h, expiration distincte du package, refus de repli sur un ancien grant/package révoqué et de replay idempotent inter-utilisateurs, blocage des nouvelles mutations expirées, isolation de deux coffres sur un appareil et effacement de l'espace React à la déconnexion.
 - RBAC et HTTP : scopes globaux partagés en lecture seule, révocation des imports, hiérarchie sans cycle, limite JSON de 1 Mio appliquée aux octets ASGI y compris chunked, upload multipart 25 Mio, `no-store` par défaut et `X-Request-ID` borné. L'enrôlement/activation MFA exige le mot de passe courant et les routes sensibles ont un rate limit authentifié.
+- Recherche, exports et alertes : huit familles de recherche paginées par curseur, scopes RBAC appliqués dans SQL avant les limites, exports assets/protocoles de 501 lignes et keyset PostgreSQL de 505 échéances sans doublon. Les actifs portent périodicité, risque et seuils ; les protocoles héritent de la périodicité. Les alertes acceptent 1 à 8 seuils uniques de 1 à 3650 jours et progressent J90 → J30 → J7 → retard avec déduplication par stade ; l'édition UI est versionnée, motivée et vérifiée par API dans le parcours E2E.
 - Signatures et inspection : vérification de l'enregistrement courant pour résultats/déviations sans `FOR UPDATE` en lecture, autorisation du scope avant toute liste même vide, filtrage par `(entity_type, entity_id)`, snapshots template/workflow/tasks et contrôle du scope global. Les cellules CSV neutralisent les préfixes de formule, espaces initiaux, contrôles et variantes full-width selon les familles de risques [OWASP CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection) ; le JSON d'audit conserve la valeur originale et le tableur cible reste à qualifier.
-- UI/UX : recherche serveur avec debounce et rejet des réponses obsolètes, inbox assignée avec retards, pagination des bruts avec boutons explicitement hors submit et compteur POST à zéro, téléchargement de rapport conditionné à l'approbation, focus du scanner et matrice de traceability lazy. La course de navigation pendant `busy` a été reproduite puis corrigée ; le scénario passe 8/8 sur WebKit et 4/4 sur Firefox avant la matrice 41/41.
+- UI/UX : recherche serveur avec debounce et rejet des réponses obsolètes, inbox assignée avec retards, pagination des bruts avec boutons explicitement hors submit et compteur POST à zéro, téléchargement de rapport conditionné à l'approbation, focus du scanner et matrice de traceability lazy. La course de navigation pendant `busy` a été reproduite puis corrigée ; le scénario passe 8/8 sur WebKit et 4/4 sur Firefox avant la matrice 56/56.
 - Accessibilité mesurée : cible `summary` de 23,1875 px à 44 px, outline de 1 px à 3 px, placeholder de 3,707:1 à 6,662:1. Les tests vérifient aussi noms accessibles, cibles ≥24 px, focus non obscured et absence de débordement à 320 px. Cela ne constitue pas un audit WCAG complet.
 - Sauvegarde : **8 tests passent**, incluant maintenance, manifeste signé, altération, restauration SQLite, rollback, entrées manquantes et expansion. Toutes les lectures de flux ZIP sont bornées à 1 Mio et les octets réels sont comptabilisés, y compris manifeste/signature. Un scénario PostgreSQL 17 jetable antérieur a aussi restauré un asset et validé la chaîne d'audit.
 - Charge historique : 4 sites, 120 utilisateurs, 2 000 assets, 2 000 protocoles, 2 802 requêtes, 0 échec, p95 agrégée environ 3,0 s sur 4 CPU avec un worker. Ce run est **antérieur à cette revue** ; aucun nouveau test H-MAX n'a été exécuté sur la version finale.
@@ -69,11 +70,12 @@ Une approche CSA peut réduire la documentation des configurations de modèles/w
 | VAL-007 | Loggers propriétaires et formats terrain non mappés | Spécifications et validation métrologie — métiers. |
 | VAL-008 | Politiques de conservation, PDF/A et signatures par marché non approuvées | Décisions AQ/Affaires réglementaires/archives. |
 | VAL-009 | Formation, procédures et approbations non signées | Finaliser le dossier de validation — sponsor/AQ/CSV. |
-| VAL-010 | Recherche globale plafonnée à 100/type et 200 résultats ; chaque page de données brutes rehash/rescanne le fichier | Mesurer les volumes réels puis paginer/optimiser avec preuves d'intégrité — DSI/métiers/CSV. |
+| VAL-010 | Le contenu interne des fichiers de loggers n'est pas indexé en full-text ; chaque page de données brutes rehash/rescanne le fichier | Préciser le besoin de recherche dans les records, mesurer les volumes puis optimiser avec preuves d'intégrité — DSI/métiers/CSV. |
 | VAL-011 | Archives ZIP signées mais non chiffrées ; proxy de restauration à 5 Gio/300 s et limites d'expansion à approuver | Stockage privé/immuable, TLS, RBAC et gestion de clés ; qualifier la confidentialité des archives et le RTO sur la cible — DSI/AQ. |
-| VAL-012 | Formulaires parfois visibles hors rôle et accessibilité seulement partiellement mesurée | Revue UX par rôle, screen readers, zoom 400 %, clavier et tests utilisateurs — métiers/AQ. |
+| VAL-012 | Gating par rôle implémenté, mais accessibilité seulement partiellement mesurée | Revue UX par rôle, screen readers, zoom 400 %, clavier et tests utilisateurs — métiers/AQ. |
 | VAL-013 | Certaines vérifications Argon2id de signature/MFA ont lieu dans la transaction du service | Mesurer la détention des connexions puis optimiser sans affaiblir l'authentification — DSI/développement. |
+| VAL-014 | Évaluation des alertes manuelle/API, backup planifié et source de temps/RFC 3161 externe non fournis | Approuver et qualifier scheduler, fuseaux, supervision, source de temps et politique d'horodatage — DSI/AQ. |
 
 ## 5. Conclusion de développement
 
-Le socle est fonctionnellement avancé et les scénarios critiques automatisés passent dans les limites documentées. **Le rapport de validation de production reste à établir et signer après clôture des VAL-001 à VAL-013.** Toute utilisation avec des données GxP réelles avant cette clôture est hors du présent statut de preuve.
+Le socle est fonctionnellement avancé et les scénarios critiques automatisés passent dans les limites documentées. **Le rapport de validation de production reste à établir et signer après clôture des VAL-001 à VAL-014.** Toute utilisation avec des données GxP réelles avant cette clôture est hors du présent statut de preuve.

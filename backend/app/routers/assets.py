@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.db import get_db
-from app.dependencies import AuthContext, authorize, get_auth_context
-from app.models import Asset, Site, utcnow
+from app.dependencies import AuthContext, authorize, authorize_site, get_auth_context
+from app.models import Asset, Site, alert_thresholds, utcnow
 from app.schemas import AssetCreate, AssetUpdate, SiteCreate, asset_payload
 from app.services.scopes import accessible_site_scope, permission_scope, requested_scope
 
@@ -82,7 +82,10 @@ def list_assets(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
-    authorize(context, "asset.read", site_id, domain)
+    if domain is None:
+        authorize_site(context, "asset.read", site_id)
+    else:
+        authorize(context, "asset.read", site_id, domain)
     statement = select(Asset).where(
         Asset.deleted_at.is_(None),
         permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
@@ -122,6 +125,9 @@ def create_asset(
         domain=payload.domain,
         qualification_due_at=payload.qualification_due_at,
         calibration_valid_until=payload.calibration_valid_until,
+        requalification_months=payload.requalification_months,
+        risk_class=payload.risk_class,
+        alert_thresholds=alert_thresholds(payload.alert_thresholds),
         attributes=payload.attributes,
         created_by=context.user.id,
     )
@@ -187,10 +193,16 @@ def update_asset(
         else:
             validate_parent(db, asset.site_id, payload.parent_id, asset.id)
             asset.parent_id = payload.parent_id
-    if payload.qualification_due_at is not None:
+    if "qualification_due_at" in payload.model_fields_set:
         asset.qualification_due_at = payload.qualification_due_at
-    if payload.calibration_valid_until is not None:
+    if "calibration_valid_until" in payload.model_fields_set:
         asset.calibration_valid_until = payload.calibration_valid_until
+    if "requalification_months" in payload.model_fields_set:
+        asset.requalification_months = payload.requalification_months
+    if "risk_class" in payload.model_fields_set:
+        asset.risk_class = payload.risk_class
+    if "alert_thresholds" in payload.model_fields_set:
+        asset.alert_thresholds = alert_thresholds(payload.alert_thresholds)
     if payload.attributes is not None:
         asset.attributes = payload.attributes
     asset.version += 1

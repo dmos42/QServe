@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { API_URL, apiToken, uiLogin } from './helpers';
-import type { InspectionSnapshot, Protocol, RawDataSet, Report, User, WorkflowTask } from '../src/types';
+import type { Asset, ConclusionProposal, Deviation, InspectionSnapshot, Protocol, RawDataSet, Report, User, WorkflowTask } from '../src/types';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -42,6 +42,41 @@ test('global search finds records beyond the loaded protocol page', async ({ pag
   await page.getByLabel('Search', { exact: true }).fill('REMOTE-ONLY');
   await expect(page.getByText('REMOTE-ONLY', { exact: true })).toBeVisible();
   expect(searchCalls).toBe(1);
+});
+
+test('global search loads cursor pages and deduplicates by type and id', async ({ page }) => {
+  await uiLogin(page, 'admin');
+  const first = {
+    type: 'asset', id: 'asset-1', code: 'PAGE-1', label: 'First page',
+    scope: { site_id: 'site-1', domain: 'equipment' }, record: {},
+  };
+  const second = {
+    type: 'asset', id: 'asset-2', code: 'PAGE-2', label: 'Second page',
+    scope: { site_id: 'site-1', domain: 'equipment' }, record: {},
+  };
+  const cursors: Array<string | null> = [];
+  await page.route('**/api/search?*', async (route) => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get('q')).toBe('PAGED');
+    const after = url.searchParams.get('after');
+    cursors.push(after);
+    const results = after === 'cursor-1' ? [first, second] : [first];
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        query: 'PAGED', count: results.length, results,
+        has_more: after === null,
+        next_after: after === null ? 'cursor-1' : null,
+      }),
+    });
+  });
+  await page.getByLabel('Search', { exact: true }).fill('PAGED');
+  await expect(page.getByText('PAGE-1', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Load 100 more', exact: true }).click();
+  await expect(page.getByText('PAGE-2', { exact: true })).toBeVisible();
+  await expect(page.locator('.search-results article')).toHaveCount(2);
+  expect(cursors).toEqual([null, 'cursor-1']);
 });
 
 test('workflow inbox shows only actionable my tasks with overdue state', async ({ page, request }) => {
@@ -162,6 +197,118 @@ test('draft report downloads are disabled with an explanation', async ({ page })
   await expect(page.getByRole('button', { name: 'Download report', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Download inspection dossier', exact: true })).toBeDisabled();
   await expect(page.getByText('Final approval is required before download.', { exact: true })).toBeVisible();
+});
+
+test('deviation tracking applies status and overdue filters', async ({ page }) => {
+  await uiLogin(page, 'executor');
+  const deviation: Deviation = {
+    id: 'deviation-1',
+    protocol_id: 'protocol-1',
+    step_key: 'temperature',
+    description: 'Overdue temperature investigation',
+    impact: { result: true },
+    justification: 'Controlled assessment',
+    status: 'open',
+    version: 1,
+    external_reference: null,
+    created_by: 'user-1',
+    approved_by: null,
+    approved_at: null,
+    rejection_reason: null,
+    due_at: '2020-01-01T00:00:00Z',
+    is_overdue: true,
+    created_at: '2020-01-01T00:00:00Z',
+    updated_at: '2020-01-01T00:00:00Z',
+  };
+  let requestedUrl = '';
+  await page.route('**/api/deviations?*', async (route) => {
+    requestedUrl = route.request().url();
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([deviation]) });
+  });
+  await page.getByRole('button', { name: 'Operations', exact: true }).click();
+  const panel = page.locator('.panel').filter({ hasText: 'Deviation tracking' });
+  await expect(panel.getByText('Overdue temperature investigation', { exact: true })).toBeVisible();
+  await panel.locator('select').selectOption('open');
+  await panel.locator('input[type="checkbox"]').check();
+  await panel.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect.poll(() => requestedUrl ? new URL(requestedUrl).searchParams.get('status') : null).toBe('open');
+  await expect.poll(() => requestedUrl ? new URL(requestedUrl).searchParams.get('overdue') : null).toBe('true');
+});
+
+test('dashboard filters are applied as timezone-aware ISO periods', async ({ page }) => {
+  await uiLogin(page, 'admin');
+  let dashboardUrl = '';
+  await page.route('**/api/dashboard?*', async (route) => {
+    dashboardUrl = route.request().url();
+    const response = await route.fetch();
+    await route.fulfill({ response });
+  });
+  await page.getByRole('button', { name: 'Operations', exact: true }).click();
+  const panel = page.locator('.panel').filter({ hasText: 'H-MAX dashboard' });
+  await panel.getByLabel('Domain', { exact: true }).fill('equipment');
+  await panel.getByLabel('Start (local timezone)', { exact: true }).fill('2026-01-01T00:00');
+  await panel.getByLabel('End (local timezone)', { exact: true }).fill('2026-12-31T00:00');
+  await panel.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect.poll(() => dashboardUrl ? new URL(dashboardUrl).searchParams.get('domain') : null).toBe('equipment');
+  await expect.poll(() => dashboardUrl ? new URL(dashboardUrl).searchParams.get('start_at') : null).toMatch(/^2026-01-01T.*Z$/);
+  await expect.poll(() => dashboardUrl ? new URL(dashboardUrl).searchParams.get('end_at') : null).toMatch(/^2026-12-31T.*Z$/);
+});
+
+test('asset alert thresholds are validated, versioned and persisted', async ({ page, request }) => {
+  await uiLogin(page, 'admin');
+  await page.getByRole('button', { name: 'Operations', exact: true }).click();
+  const dashboard = page.locator('.panel').filter({ hasText: 'H-MAX dashboard' });
+  await dashboard.getByRole('combobox', { name: 'Site', exact: true }).selectOption({ index: 1 });
+  await dashboard.getByRole('button', { name: 'Apply', exact: true }).click();
+  const panel = page.locator('.panel').filter({ hasText: 'Asset alert policy' });
+  const card = panel.locator('article').filter({ hasText: 'E2E-EQ-001' });
+  const input = card.getByLabel('Alert thresholds for E2E-EQ-001', { exact: true });
+  await expect(input).toBeVisible();
+  await input.fill('30, 30');
+  await card.getByRole('button', { name: 'Save thresholds', exact: true }).click();
+  await expect(page.locator('.error.banner')).toContainText('unique integer thresholds');
+  await input.fill('120, 60, 30');
+  await card.getByRole('button', { name: 'Save thresholds', exact: true }).click();
+  await expect(page.locator('.success.banner')).toContainText('Thresholds saved for E2E-EQ-001.');
+  await expect(input).toHaveValue('120, 60, 30');
+
+  const token = await apiToken(request, 'admin');
+  const sitesResponse = await request.get(`${API_URL}/api/sites`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const sites = await sitesResponse.json() as Array<{ id: string; code: string }>;
+  const assetsResponse = await request.get(`${API_URL}/api/assets?site_id=${sites[0].id}&limit=500`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const assets = await assetsResponse.json() as Asset[];
+  expect(assets.find((asset) => asset.code === 'E2E-EQ-001')?.alert_thresholds).toEqual([120, 60, 30]);
+});
+
+test('report conclusion proposal survives online status refresh', async ({ page }) => {
+  await uiLogin(page, 'admin');
+  await page.locator('.protocol-card').filter({ has: page.getByRole('heading', { name: 'E2E-IQOQ-001', exact: true }) }).getByRole('button', { name: 'Download', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'E2E-IQOQ-001', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Start execution', exact: true }).click();
+  await expect(page.locator('.section-heading .badge')).toHaveText('in_progress');
+  await page.getByRole('button', { name: 'Submit for review', exact: true }).click();
+  await expect(page.locator('.section-heading .badge')).toHaveText('results_review');
+  await page.route('**/api/protocols/*/status', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+  });
+  const proposal: ConclusionProposal = {
+    code: 'non_conformant_with_approved_deviation',
+    label: 'Non-conformant with approved deviation',
+    incomplete_steps: [],
+    non_conformant_steps: ['visual'],
+    open_deviation_ids: [],
+  };
+  await page.route('**/api/reports/protocols/*/conclusion?*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(proposal) });
+  });
+  await page.getByRole('button', { name: 'report_draft', exact: true }).click();
+  await expect(page.locator('.section-heading .badge')).toHaveText('report_draft');
+  await expect(page.getByText(/System-proposed conclusion:/)).toContainText(proposal.label);
+  await expect(page.getByRole('textbox', { name: 'Author-validated conclusion', exact: true })).toHaveValue(proposal.label);
 });
 
 test('scanner traps focus, closes with Escape and restores focus', async ({ page }) => {

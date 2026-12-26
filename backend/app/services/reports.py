@@ -25,6 +25,7 @@ from app.dependencies import AuthContext, user_has_permission
 from app.models import (
     Attachment,
     Deviation,
+    DeviationStatus,
     Protocol,
     ProtocolResult,
     Report,
@@ -34,7 +35,7 @@ from app.models import (
 from app.routers.protocols import deviation_payload
 from app.schemas import asset_payload, protocol_payload, template_payload
 from app.services.concurrency import lock_protocol
-from app.services.execution import result_payload
+from app.services.execution import assert_required_attachments, result_payload
 from app.services.signatures import signature_payload
 from app.services.signing import get_signing_service
 from app.services.spreadsheet import spreadsheet_cell
@@ -63,8 +64,9 @@ th { background: #e2e8f0; } .meta { color: #475569; } .conformant { color: #1665
 </style>
 </head>
 <body>
-<h1>{{ labels.title }}</h1>
+<h1>{{ report_title }}</h1>
 <p class="meta">{{ labels.report_id }} : {{ report.id }} — {{ labels.version }} : {{ report.version }} — {{ labels.generated_at }} : {{ now }}</p>
+<p>{{ report_introduction }}</p>
 <h2>{{ labels.identification }}</h2>
 <table>
 <tr><th>{{ labels.protocol }}</th><td>{{ content.protocol.code }} ({{ labels.version }} {{ content.protocol.version }})</td></tr>
@@ -81,6 +83,7 @@ th { background: #e2e8f0; } .meta { color: #475569; } .conformant { color: #1665
 <table><thead><tr><th>{{ labels.step }}</th><th>{{ labels.description }}</th><th>{{ labels.status }}</th><th>{{ labels.justification }}</th></tr></thead><tbody>
 {% for deviation in content.deviations %}<tr><td>{{ deviation.step_key or "" }}</td><td>{{ deviation.description }}</td><td>{{ deviation.status }}</td><td>{{ deviation.justification }}</td></tr>{% endfor %}
 </tbody></table>
+<h2>{{ labels.proposed_conclusion }}</h2><p>{{ content.proposed_conclusion.label }}</p>
 <h2>{{ labels.conclusion }}</h2><p>{{ content.conclusion }}</p>
 <h2>{{ labels.signatures }}</h2>
 <table class="signature"><thead><tr><th>{{ labels.meaning }}</th><th>{{ labels.signer }}</th><th>{{ labels.signed_at }}</th><th>{{ labels.record_hash }}</th></tr></thead><tbody>
@@ -113,7 +116,8 @@ LABELS = {
         "description": "Description",
         "status": "Statut",
         "justification": "Justification",
-        "conclusion": "Conclusion",
+        "proposed_conclusion": "Conclusion proposée par le système",
+        "conclusion": "Conclusion validée par le rédacteur",
         "signatures": "Signatures",
         "meaning": "Sens",
         "signer": "Signataire",
@@ -143,7 +147,8 @@ LABELS = {
         "description": "Description",
         "status": "Status",
         "justification": "Justification",
-        "conclusion": "Conclusion",
+        "proposed_conclusion": "System-proposed conclusion",
+        "conclusion": "Author-validated conclusion",
         "signatures": "Signatures",
         "meaning": "Meaning",
         "signer": "Signer",
@@ -164,17 +169,113 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+CONCLUSION_LABELS = {
+    "incomplete": {
+        "fr": "Conclusion indéterminée — résultats incomplets ou invalides",
+        "en": "Undetermined conclusion — incomplete or invalid results",
+    },
+    "pending_deviation": {
+        "fr": "Écart en attente d’approbation",
+        "en": "Deviation pending approval",
+    },
+    "non_conformant_pending_deviation": {
+        "fr": "Non conforme — écart en attente d’approbation",
+        "en": "Non-conformant — deviation pending approval",
+    },
+    "non_conformant_with_approved_deviation": {
+        "fr": "Non conforme avec écart approuvé",
+        "en": "Non-conformant with approved deviation",
+    },
+    "non_conformant": {"fr": "Non conforme", "en": "Non-conformant"},
+    "conformant_with_approved_deviation": {
+        "fr": "Conforme avec écart approuvé",
+        "en": "Conformant with approved deviation",
+    },
+    "conformant": {"fr": "Conforme", "en": "Conformant"},
+}
+
+
+def propose_conclusion(
+    db: Session,
+    protocol: Protocol,
+    language: str,
+    results: list[ProtocolResult] | None = None,
+    deviations: list[Deviation] | None = None,
+) -> dict[str, Any]:
+    if results is None:
+        results = list(
+            db.scalars(
+                select(ProtocolResult).where(ProtocolResult.protocol_id == protocol.id)
+            ).all()
+        )
+    if deviations is None:
+        deviations = list(
+            db.scalars(select(Deviation).where(Deviation.protocol_id == protocol.id)).all()
+        )
+    latest: dict[str, ProtocolResult] = {}
+    for result in results:
+        current = latest.get(result.step_key)
+        if current is None or result.version > current.version:
+            latest[result.step_key] = result
+    incomplete: list[str] = []
+    non_conformant: list[str] = []
+    for step in protocol.content.get("steps", []):
+        key = step["key"]
+        latest_result = latest.get(key)
+        if (
+            latest_result is None
+            or not latest_result.is_complete
+            or latest_result.acceptance_status == "error"
+        ):
+            incomplete.append(key)
+        elif latest_result.acceptance_status == "non_conformant":
+            non_conformant.append(key)
+    open_deviations = [
+        item for item in deviations if DeviationStatus(item.status) == DeviationStatus.OPEN
+    ]
+    approved_steps = {
+        item.step_key
+        for item in deviations
+        if DeviationStatus(item.status) == DeviationStatus.APPROVED and item.step_key is not None
+    }
+    if incomplete:
+        code = "incomplete"
+    elif open_deviations:
+        code = "non_conformant_pending_deviation" if non_conformant else "pending_deviation"
+    elif non_conformant:
+        code = (
+            "non_conformant_with_approved_deviation"
+            if all(key in approved_steps for key in non_conformant)
+            else "non_conformant"
+        )
+    elif any(DeviationStatus(item.status) == DeviationStatus.APPROVED for item in deviations):
+        code = "conformant_with_approved_deviation"
+    else:
+        code = "conformant"
+    return {
+        "code": code,
+        "label": CONCLUSION_LABELS[code][language],
+        "incomplete_steps": incomplete,
+        "non_conformant_steps": non_conformant,
+        "open_deviation_ids": [str(item.id) for item in open_deviations],
+    }
+
+
 def build_report_content(
     db: Session, protocol: Protocol, conclusion: str, language: str
 ) -> dict[str, Any]:
-    results = db.scalars(
-        select(ProtocolResult)
-        .where(ProtocolResult.protocol_id == protocol.id)
-        .order_by(ProtocolResult.step_key, ProtocolResult.version)
-    ).all()
-    deviations = db.scalars(
-        select(Deviation).where(Deviation.protocol_id == protocol.id).order_by(Deviation.created_at)
-    ).all()
+    results = list(
+        db.scalars(
+            select(ProtocolResult)
+            .where(ProtocolResult.protocol_id == protocol.id)
+            .order_by(ProtocolResult.step_key, ProtocolResult.version)
+        ).all()
+    )
+    deviations = list(
+        db.scalars(
+            select(Deviation).where(Deviation.protocol_id == protocol.id).order_by(Deviation.created_at)
+        ).all()
+    )
     attachments = db.scalars(
         select(Attachment)
         .where(Attachment.protocol_id == protocol.id, Attachment.deleted_at.is_(None))
@@ -206,6 +307,9 @@ def build_report_content(
             for item in attachments
         ],
         "conclusion": conclusion,
+        "proposed_conclusion": propose_conclusion(
+            db, protocol, language, results=results, deviations=deviations
+        ),
         "language": language,
     }
 
@@ -250,6 +354,9 @@ def render_report(
     content = report.manifest["content"]
     signatures = related_signatures(db, protocol, report, include_global_audit)
     language = report.language
+    report_config = content["template"].get("content", {}).get("report", {})
+    report_title = report_config.get("title", {}).get(language, LABELS[language]["title"])
+    report_introduction = report_config.get("introduction", {}).get(language, "")
     html = (
         Environment(autoescape=True)
         .from_string(TEMPLATE)
@@ -259,6 +366,8 @@ def render_report(
             signatures=signatures,
             labels=LABELS[language],
             language=language,
+            report_title=report_title,
+            report_introduction=report_introduction,
             now=utcnow().isoformat(),
         )
     )
@@ -300,6 +409,7 @@ def create_report(
     db: Session, protocol: Protocol, conclusion: str, language: str, context: AuthContext
 ) -> Report:
     protocol = lock_protocol(db, protocol.id)
+    assert_required_attachments(db, protocol)
     content = build_report_content(db, protocol, conclusion, language)
     version = (
         db.scalar(
@@ -430,6 +540,7 @@ def report_payload(report: Report) -> dict[str, Any]:
         "status": report.status,
         "pdf_sha256": report.pdf_sha256,
         "manifest": {key: value for key, value in report.manifest.items() if key != "content"},
+        "proposed_conclusion": report.manifest.get("content", {}).get("proposed_conclusion"),
         "created_by": str(report.created_by),
         "approved_by": str(report.approved_by) if report.approved_by else None,
         "approved_at": report.approved_at.isoformat() if report.approved_at else None,

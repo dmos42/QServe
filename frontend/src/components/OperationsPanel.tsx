@@ -3,7 +3,7 @@ import { apiRequest, downloadRequest, formRequest } from '../lib/api';
 import type { SessionManager } from '../lib/session';
 import { displayDate, errorMessage, hasPermission, saveBlob } from '../lib/ui';
 import type { Language } from '../i18n';
-import type { Asset, BackupRecord, DashboardData, ImportBatch, JsonValue, NotificationItem, RawDataSet, Site } from '../types';
+import type { Asset, BackupRecord, DashboardData, Deviation, ImportBatch, JsonValue, NotificationItem, RawDataSet, Site } from '../types';
 
 interface Props {
   session: SessionManager;
@@ -21,12 +21,26 @@ const RAW_PAGE_SIZE = 100;
 export default function OperationsPanel({ session, online, language, protocolId }: Props) {
   const user = session.requireUser();
   const initialSite = user.roles.find((role) => role.site_id)?.site_id ?? '';
+  const initialDomain = user.roles.find((role) => role.domain)?.domain ?? '';
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [sites, setSites] = useState<Site[]>([]);
   const [siteId, setSiteId] = useState(initialSite);
+  const [domainFilter, setDomainFilter] = useState(initialDomain);
+  const [startAt, setStartAt] = useState('');
+  const [endAt, setEndAt] = useState('');
+  const [responsibleId, setResponsibleId] = useState('');
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [policyAssets, setPolicyAssets] = useState<Asset[]>([]);
+  const [policyOffset, setPolicyOffset] = useState(0);
+  const [policyHasMore, setPolicyHasMore] = useState(false);
+  const [thresholdDrafts, setThresholdDrafts] = useState<Record<string, string>>({});
+  const [deviations, setDeviations] = useState<Deviation[]>([]);
+  const [deviationStatus, setDeviationStatus] = useState('');
+  const [deviationOverdue, setDeviationOverdue] = useState(false);
+  const [deviationOffset, setDeviationOffset] = useState(0);
+  const [deviationHasMore, setDeviationHasMore] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importKind, setImportKind] = useState('assets');
@@ -68,18 +82,123 @@ export default function OperationsPanel({ session, online, language, protocolId 
     }
   }
 
+  function deviationPath(offset: number): string {
+    const params = new URLSearchParams({ offset: String(offset), limit: '100' });
+    if (siteId) params.set('site_id', siteId);
+    if (domainFilter) params.set('domain', domainFilter);
+    if (startAt) params.set('start_at', new Date(startAt).toISOString());
+    if (endAt) params.set('end_at', new Date(endAt).toISOString());
+    if (responsibleId) params.set('created_by', responsibleId);
+    if (deviationStatus) params.set('status', deviationStatus);
+    if (deviationOverdue) params.set('overdue', 'true');
+    return `/api/deviations?${params.toString()}`;
+  }
+
+  function policyPath(offset: number): string {
+    const params = new URLSearchParams({ site_id: siteId, offset: String(offset), limit: '100' });
+    if (domainFilter) params.set('domain', domainFilter);
+    return `/api/assets?${params.toString()}`;
+  }
+
+  function thresholdsText(asset: Asset): string {
+    return (asset.alert_thresholds ?? [90, 30, 7]).join(', ');
+  }
+
   async function loadCommon(): Promise<void> {
     await session.authorized(async (token) => {
-      const query = siteId ? `?site_id=${encodeURIComponent(siteId)}&limit=100` : '?limit=100';
-      const [siteList, dashboardData, notificationItems] = await Promise.all([
+      const dashboardParams = new URLSearchParams({ limit: '100' });
+      if (siteId) dashboardParams.set('site_id', siteId);
+      if (domainFilter) dashboardParams.set('domain', domainFilter);
+      if (startAt) dashboardParams.set('start_at', new Date(startAt).toISOString());
+      if (endAt) dashboardParams.set('end_at', new Date(endAt).toISOString());
+      if (responsibleId) dashboardParams.set('responsible_id', responsibleId);
+      const query = `?${dashboardParams.toString()}`;
+      const policyRequest = siteId && hasPermission(user, 'asset.read')
+        ? apiRequest<Asset[]>(session.baseUrl, policyPath(0), token)
+        : Promise.resolve([]);
+      const dashboardRequest = hasPermission(user, 'search.read')
+        ? apiRequest<DashboardData>(session.baseUrl, `/api/dashboard${query}`, token)
+        : Promise.resolve(null);
+      const notificationRequest = hasPermission(user, 'notification.read')
+        ? apiRequest<NotificationItem[]>(session.baseUrl, '/api/notifications', token)
+        : Promise.resolve([]);
+      const deviationRequest = hasPermission(user, 'protocol.read')
+        ? apiRequest<Deviation[]>(session.baseUrl, deviationPath(0), token)
+        : Promise.resolve([]);
+      const [siteList, dashboardData, notificationItems, deviationItems, policyItems] = await Promise.all([
         apiRequest<Site[]>(session.baseUrl, '/api/sites', token),
-        apiRequest<DashboardData>(session.baseUrl, `/api/dashboard${query}`, token),
-        apiRequest<NotificationItem[]>(session.baseUrl, '/api/notifications', token),
+        dashboardRequest,
+        notificationRequest,
+        deviationRequest,
+        policyRequest,
       ]);
       setSites(siteList);
       setDashboard(dashboardData);
       setNotifications(notificationItems);
+      setDeviations(deviationItems);
+      setDeviationOffset(deviationItems.length);
+      setDeviationHasMore(deviationItems.length === 100);
+      setPolicyAssets(policyItems);
+      setPolicyOffset(policyItems.length);
+      setPolicyHasMore(policyItems.length === 100);
+      setThresholdDrafts(Object.fromEntries(policyItems.map((asset) => [asset.id, thresholdsText(asset)])));
       await loadBackups(token);
+    });
+  }
+
+  async function loadMoreDeviations(): Promise<void> {
+    await run(async () => {
+      const items = await session.authorized((token) => apiRequest<Deviation[]>(session.baseUrl, deviationPath(deviationOffset), token));
+      setDeviations((current) => {
+        const ids = new Set(current.map((item) => item.id));
+        return [...current, ...items.filter((item) => !ids.has(item.id))];
+      });
+      setDeviationOffset((current) => current + items.length);
+      setDeviationHasMore(items.length === 100);
+    });
+  }
+
+  async function loadMorePolicy(): Promise<void> {
+    await run(async () => {
+      const items = await session.authorized((token) => apiRequest<Asset[]>(session.baseUrl, policyPath(policyOffset), token));
+      setPolicyAssets((current) => {
+        const ids = new Set(current.map((item) => item.id));
+        return [...current, ...items.filter((item) => !ids.has(item.id))];
+      });
+      setThresholdDrafts((current) => ({
+        ...current,
+        ...Object.fromEntries(items.map((asset) => [asset.id, thresholdsText(asset)])),
+      }));
+      setPolicyOffset((current) => current + items.length);
+      setPolicyHasMore(items.length === 100);
+    });
+  }
+
+  async function saveThresholds(asset: Asset): Promise<void> {
+    const raw = thresholdDrafts[asset.id] ?? thresholdsText(asset);
+    const thresholds = raw.split(',').map((item) => Number(item.trim()));
+    if (
+      raw.trim() === '' || thresholds.length > 8 ||
+      thresholds.some((day) => !Number.isInteger(day) || day < 1 || day > 3650) ||
+      new Set(thresholds).size !== thresholds.length
+    ) {
+      setError(text(language, 'Saisir 1 à 8 seuils uniques, entiers, entre 1 et 3650 jours.', 'Enter 1 to 8 unique integer thresholds between 1 and 3650 days.'));
+      return;
+    }
+    await run(async () => {
+      await session.authorized((token) => apiRequest<Asset>(
+        session.baseUrl,
+        `/api/assets/${asset.id}`,
+        token,
+        'PUT',
+        {
+          version: asset.version,
+          alert_thresholds: thresholds,
+          change_reason: text(language, 'Mise à jour contrôlée des seuils d’alerte', 'Controlled alert threshold update'),
+        },
+      ));
+      await loadCommon();
+      setMessage(text(language, `Seuils enregistrés pour ${asset.code}.`, `Thresholds saved for ${asset.code}.`));
     });
   }
 
@@ -122,9 +241,20 @@ export default function OperationsPanel({ session, online, language, protocolId 
 
   async function evaluateAlerts(): Promise<void> {
     await run(async () => {
-      await session.authorized((token) => apiRequest(session.baseUrl, '/api/requalification/evaluate', token, 'POST', {}));
+      const params = new URLSearchParams();
+      if (siteId) params.set('site_id', siteId);
+      if (domainFilter) params.set('domain', domainFilter);
+      const path = `/api/requalification/evaluate?${params.toString()}`;
+      const result = await session.authorized((token) => apiRequest<{
+        notifications_created: number;
+        stages: Record<string, number>;
+      }>(session.baseUrl, path, token, 'POST', {}));
       await loadCommon();
-      setMessage(text(language, 'Échéances évaluées', 'Due dates evaluated'));
+      setMessage(text(
+        language,
+        `Échéances évaluées : ${result.notifications_created} notification(s), ${JSON.stringify(result.stages)}.`,
+        `Due dates evaluated: ${result.notifications_created} notification(s), ${JSON.stringify(result.stages)}.`,
+      ));
     });
   }
 
@@ -212,7 +342,7 @@ export default function OperationsPanel({ session, online, language, protocolId 
     });
   }
 
-  const exportSite = siteId ? `site_id=${encodeURIComponent(siteId)}&` : '';
+  const exportSite = `${siteId ? `site_id=${encodeURIComponent(siteId)}&` : ''}${domainFilter ? `domain=${encodeURIComponent(domainFilter)}&` : ''}`;
   const canRestore = hasPermission(user, 'backup.restore');
   const recordStart = records.length > 0 ? recordOffset + 1 : 0;
   const recordEnd = recordOffset + records.length;
@@ -223,17 +353,27 @@ export default function OperationsPanel({ session, online, language, protocolId 
     {message && <p className="success banner" role="status">{message}</p>}
     {!online && <p className="empty">{text(language, 'Ces fonctions nécessitent une connexion au serveur interne.', 'These functions require a connection to the internal server.')}</p>}
 
-    <div className="panel"><h2>{text(language, 'Tableau de bord H-MAX', 'H-MAX dashboard')}</h2><div className="form-grid"><label>{text(language, 'Site', 'Site')}<select value={siteId} onChange={(event) => setSiteId(event.target.value)}><option value="">—</option>{sites.map((site) => <option key={site.id} value={site.id}>{site.code} — {site.name}</option>)}</select></label><div className="button-row"><button disabled={!online || busy} onClick={() => void run(loadCommon)}>{text(language, 'Appliquer', 'Apply')}</button>{hasPermission(user, 'notification.create') && <button className="secondary" disabled={!online || busy} onClick={() => void evaluateAlerts()}>{text(language, 'Évaluer les échéances', 'Evaluate due dates')}</button>}</div></div>
-      {dashboard && <><div className="table-scroll"><table><tbody>{Object.entries(dashboard.counts).filter(([key]) => key !== 'by_status').map(([key, value]) => <tr key={key}><th>{key}</th><td>{String(value)}</td></tr>)}</tbody></table></div><p className="muted">{text(language, 'Statuts', 'Statuses')}: {JSON.stringify(dashboard.counts.by_status)}</p><AlertAssets title={text(language, 'Requalification', 'Requalification')} assets={dashboard.requalification} language={language} /><AlertAssets title={text(language, 'Étalonnage', 'Calibration')} assets={dashboard.calibration} language={language} /></>}
+    <div className="panel"><h2>{text(language, 'Tableau de bord H-MAX', 'H-MAX dashboard')}</h2><div className="form-grid"><label>{text(language, 'Site', 'Site')}<select value={siteId} onChange={(event) => setSiteId(event.target.value)}><option value="">—</option>{sites.map((site) => <option key={site.id} value={site.id}>{site.code} — {site.name}</option>)}</select></label><label>{text(language, 'Domaine', 'Domain')}<input value={domainFilter} onChange={(event) => setDomainFilter(event.target.value)} /></label><label>{text(language, 'Début (fuseau local)', 'Start (local timezone)')}<input type="datetime-local" value={startAt} onChange={(event) => setStartAt(event.target.value)} /></label><label>{text(language, 'Fin (fuseau local)', 'End (local timezone)')}<input type="datetime-local" value={endAt} onChange={(event) => setEndAt(event.target.value)} /></label><label>{text(language, 'Responsable (user ID)', 'Responsible (user ID)')}<input value={responsibleId} onChange={(event) => setResponsibleId(event.target.value)} /></label><div className="button-row"><button disabled={!online || busy || !hasPermission(user, 'search.read')} onClick={() => void run(loadCommon)}>{text(language, 'Appliquer', 'Apply')}</button>{hasPermission(user, 'notification.create') && <button className="secondary" disabled={!online || busy} onClick={() => void evaluateAlerts()}>{text(language, 'Évaluer les échéances', 'Evaluate due dates')}</button>}</div></div>
+      {dashboard && <><div className="table-scroll"><table><tbody>{Object.entries(dashboard.counts).filter(([key]) => key !== 'by_status').map(([key, value]) => <tr key={key}><th>{key}</th><td>{String(value)}</td></tr>)}</tbody></table></div><p className="muted">{text(language, 'Statuts', 'Statuses')}: {JSON.stringify(dashboard.counts.by_status)}</p>{dashboard.task_stages.length > 0 && <div className="table-scroll"><table><thead><tr><th>{text(language, 'Stade', 'Stage')}</th><th>{text(language, 'En attente', 'Pending')}</th><th>{text(language, 'En retard', 'Overdue')}</th><th>{text(language, 'Terminées', 'Completed')}</th><th>{text(language, 'Durée moyenne (s)', 'Average duration (s)')}</th></tr></thead><tbody>{dashboard.task_stages.map((stage) => <tr key={stage.stage}><th>{stage.stage}</th><td>{stage.pending}</td><td>{stage.overdue}</td><td>{stage.completed}</td><td>{stage.average_completion_seconds === null ? '—' : Math.round(stage.average_completion_seconds)}</td></tr>)}</tbody></table></div>}<p className="muted">{text(language, 'Écarts par statut', 'Deviations by status')}: {JSON.stringify(dashboard.deviation_metrics.by_status)} · {text(language, 'Clôture moyenne (s)', 'Average closure (s)')}: {dashboard.deviation_metrics.average_closure_seconds === null ? '—' : Math.round(dashboard.deviation_metrics.average_closure_seconds)}</p><AlertAssets title={text(language, 'Requalification', 'Requalification')} assets={dashboard.requalification} language={language} /><AlertAssets title={text(language, 'Étalonnage', 'Calibration')} assets={dashboard.calibration} language={language} /></>}
     </div>
 
-    <div className="panel"><h2>{text(language, 'Exports contrôlés', 'Controlled exports')}</h2><div className="button-row"><button className="secondary" disabled={!online || busy || !siteId} onClick={() => void download(`/api/exports/assets?${exportSite}format=csv`, 'qserve-assets.csv')}>{text(language, 'Actifs CSV', 'Assets CSV')}</button><button className="secondary" disabled={!online || busy} onClick={() => void download(`/api/exports/protocols?${exportSite}format=xlsx`, 'qserve-protocols.xlsx')}>{text(language, 'Protocoles XLSX', 'Protocols XLSX')}</button><button className="secondary" disabled={!online || busy} onClick={() => void download(`/api/exports/requalification?${exportSite}format=csv`, 'qserve-due.csv')}>{text(language, 'Échéances CSV', 'Due dates CSV')}</button></div></div>
+    <div className="panel"><h2>{text(language, 'Politique d’alerte des actifs', 'Asset alert policy')}</h2><p className="muted">{text(language, 'Seuils en jours, du plus lointain au plus proche. Le stade en retard est toujours évalué. Chaque changement est versionné et audité.', 'Thresholds in days, from furthest to nearest. Overdue is always evaluated. Every change is versioned and audited.')}</p>
+      {!siteId ? <p className="empty">{text(language, 'Sélectionnez un site pour configurer les actifs.', 'Select a site to configure assets.')}</p> : policyAssets.length === 0 ? <p>—</p> : policyAssets.map((asset) => <article className="conflict" key={asset.id}><div className="card-title"><strong>{asset.code} — {asset.name}</strong><span className="badge">v{asset.version}</span></div><p className="muted">{asset.domain} · {text(language, 'Requalification', 'Requalification')}: {displayDate(asset.qualification_due_at, language)} · {text(language, 'Étalonnage', 'Calibration')}: {displayDate(asset.calibration_valid_until, language)}</p><div className="form-grid"><label>{text(language, 'Seuils d’alerte (jours)', 'Alert thresholds (days)')}<input aria-label={`${text(language, 'Seuils d’alerte pour', 'Alert thresholds for')} ${asset.code}`} value={thresholdDrafts[asset.id] ?? thresholdsText(asset)} onChange={(event) => setThresholdDrafts((current) => ({ ...current, [asset.id]: event.target.value }))} /></label><div className="button-row"><button className="secondary" disabled={!online || busy || !hasPermission(user, 'asset.update')} onClick={() => void saveThresholds(asset)}>{text(language, 'Enregistrer les seuils', 'Save thresholds')}</button></div></div></article>)}
+      {policyHasMore && <button className="secondary" disabled={!online || busy} onClick={() => void loadMorePolicy()}>{text(language, 'Charger 100 actifs de plus', 'Load 100 more assets')}</button>}
+    </div>
+
+    <div className="panel"><h2>{text(language, 'Suivi des écarts', 'Deviation tracking')}</h2><div className="form-grid"><label>{text(language, 'Statut', 'Status')}<select value={deviationStatus} onChange={(event) => setDeviationStatus(event.target.value)}><option value="">—</option><option value="open">open</option><option value="approved">approved</option><option value="rejected">rejected</option></select></label><label className="check"><input type="checkbox" checked={deviationOverdue} onChange={(event) => setDeviationOverdue(event.target.checked)} />{text(language, 'En retard uniquement', 'Overdue only')}</label><div className="button-row"><button disabled={!online || busy || !hasPermission(user, 'protocol.read')} onClick={() => void run(loadCommon)}>{text(language, 'Appliquer', 'Apply')}</button></div></div>
+      {deviations.length === 0 ? <p>—</p> : deviations.map((item) => <article className="conflict" key={item.id}><div className="card-title"><strong>{item.protocol_id}{item.step_key ? ` · ${item.step_key}` : ''}</strong><span className={`badge ${item.is_overdue ? 'danger' : item.status === 'approved' ? 'ok' : 'warning'}`}>{item.is_overdue ? text(language, 'En retard', 'Overdue') : item.status}</span></div><p>{item.description}</p><p className="muted">{text(language, 'Créé le', 'Created')} {displayDate(item.created_at, language)} · {text(language, 'Échéance', 'Due')} {displayDate(item.due_at, language)} · {text(language, 'Responsable', 'Owner')} {item.created_by}</p></article>)}
+      {deviationHasMore && <button className="secondary" disabled={!online || busy} onClick={() => void loadMoreDeviations()}>{text(language, 'Charger 100 de plus', 'Load 100 more')}</button>}
+    </div>
+
+    <div className="panel"><h2>{text(language, 'Exports contrôlés', 'Controlled exports')}</h2><div className="button-row"><button className="secondary" disabled={!online || busy || !siteId || !hasPermission(user, 'asset.read')} onClick={() => void download(`/api/exports/assets?${exportSite}format=csv`, 'qserve-assets.csv')}>{text(language, 'Actifs CSV', 'Assets CSV')}</button><button className="secondary" disabled={!online || busy || !hasPermission(user, 'protocol.read')} onClick={() => void download(`/api/exports/protocols?${exportSite}format=xlsx`, 'qserve-protocols.xlsx')}>{text(language, 'Protocoles XLSX', 'Protocols XLSX')}</button><button className="secondary" disabled={!online || busy || !hasPermission(user, 'search.read')} onClick={() => void download(`/api/exports/requalification?${exportSite}format=csv`, 'qserve-due.csv')}>{text(language, 'Échéances CSV', 'Due dates CSV')}</button></div></div>
 
     <div className="panel"><h2>{text(language, 'Notifications', 'Notifications')}</h2>{notifications.length === 0 ? <p>—</p> : notifications.map((item) => <article className="conflict" key={item.id}><strong>{item.title}</strong><p>{item.body}</p><p className="muted">{displayDate(item.created_at, language)} · {item.status}{item.read_at ? ` · ${displayDate(item.read_at, language)}` : ''}</p>{!item.read_at && <button className="secondary" disabled={!online || busy} onClick={() => void markRead(item.id)}>{text(language, 'Marquer comme lue', 'Mark as read')}</button>}</article>)}</div>
 
-    <form className="panel" onSubmit={(event) => void submitImport(event)}><h2>{text(language, 'Import et migration', 'Import and migration')}</h2><div className="form-grid"><label>{text(language, 'Fichier', 'File')}<input type="file" required accept=".csv,.xlsx,.xlsm,.docx,.pdf,.txt,.json,.xml" onChange={(event) => setImportFile(event.target.files?.[0] ?? null)} /></label><label>Type<select value={importKind} onChange={(event) => setImportKind(event.target.value)}><option value="assets">Assets</option><option value="documents">Documents</option></select></label><label>Mapping JSON<textarea value={mapping} onChange={(event) => setMapping(event.target.value)} /></label><label className="check"><input type="checkbox" checked={importDryRun} onChange={(event) => setImportDryRun(event.target.checked)} />{text(language, 'Simulation sans écriture', 'Dry run without writes')}</label><label className="check"><input type="checkbox" checked={updateExisting} onChange={(event) => setUpdateExisting(event.target.checked)} />{text(language, 'Mise à jour versionnée autorisée', 'Allow versioned updates')}</label></div><button disabled={!online || busy || !importFile || (importKind === 'documents' && !protocolId)} type="submit">{text(language, 'Analyser / importer', 'Analyze / import')}</button>{importResult && <pre className="data-preview">{JSON.stringify(importResult, null, 2)}</pre>}</form>
+    {hasPermission(user, 'import.create') && <form className="panel" onSubmit={(event) => void submitImport(event)}><h2>{text(language, 'Import et migration', 'Import and migration')}</h2><div className="form-grid"><label>{text(language, 'Fichier', 'File')}<input type="file" required accept=".csv,.xlsx,.xlsm,.docx,.pdf,.txt,.json,.xml" onChange={(event) => setImportFile(event.target.files?.[0] ?? null)} /></label><label>Type<select value={importKind} onChange={(event) => setImportKind(event.target.value)}><option value="assets">Assets</option><option value="documents">Documents</option></select></label><label>Mapping JSON<textarea value={mapping} onChange={(event) => setMapping(event.target.value)} /></label><label className="check"><input type="checkbox" checked={importDryRun} onChange={(event) => setImportDryRun(event.target.checked)} />{text(language, 'Simulation sans écriture', 'Dry run without writes')}</label><label className="check"><input type="checkbox" checked={updateExisting} onChange={(event) => setUpdateExisting(event.target.checked)} />{text(language, 'Mise à jour versionnée autorisée', 'Allow versioned updates')}</label></div><button disabled={!online || busy || !importFile || (importKind === 'documents' && !protocolId)} type="submit">{text(language, 'Analyser / importer', 'Analyze / import')}</button>{importResult && <pre className="data-preview">{JSON.stringify(importResult, null, 2)}</pre>}</form>}
 
-    <form className="panel" onSubmit={(event) => void submitRawData(event)}><h2>{text(language, 'Données brutes du protocole', 'Protocol raw data')}</h2>{!protocolId ? <p className="muted">{text(language, 'Ouvrez un protocole pour importer ses données brutes.', 'Open a protocol to import its raw data.')}</p> : <><div className="form-grid"><label>{text(language, 'Fichier CSV, JSON ou XML', 'CSV, JSON or XML file')}<input type="file" required accept=".csv,.json,.xml" onChange={(event) => setRawFile(event.target.files?.[0] ?? null)} /></label><label>Format<select value={rawFormat} onChange={(event) => setRawFormat(event.target.value)}><option value="csv">CSV</option><option value="json">JSON</option><option value="xml">XML</option></select></label><label>{text(language, 'Unité normalisée', 'Normalized unit')}<input required value={rawUnit} onChange={(event) => setRawUnit(event.target.value)} /></label><label>Result ID (optionnel)<input value={rawResultId} onChange={(event) => setRawResultId(event.target.value)} /></label></div><button disabled={!online || busy || !rawFile} type="submit">{text(language, 'Importer et normaliser', 'Import and normalize')}</button></>}
+    <form className="panel" onSubmit={(event) => void submitRawData(event)}><h2>{text(language, 'Données brutes du protocole', 'Protocol raw data')}</h2>{!protocolId ? <p className="muted">{text(language, 'Ouvrez un protocole pour importer ses données brutes.', 'Open a protocol to import its raw data.')}</p> : <>{hasPermission(user, 'attachment.create') && <><div className="form-grid"><label>{text(language, 'Fichier CSV, JSON ou XML', 'CSV, JSON or XML file')}<input type="file" required accept=".csv,.json,.xml" onChange={(event) => setRawFile(event.target.files?.[0] ?? null)} /></label><label>Format<select value={rawFormat} onChange={(event) => setRawFormat(event.target.value)}><option value="csv">CSV</option><option value="json">JSON</option><option value="xml">XML</option></select></label><label>{text(language, 'Unité normalisée', 'Normalized unit')}<input required value={rawUnit} onChange={(event) => setRawUnit(event.target.value)} /></label><label>Result ID (optionnel)<input value={rawResultId} onChange={(event) => setRawResultId(event.target.value)} /></label></div><button disabled={!online || busy || !rawFile} type="submit">{text(language, 'Importer et normaliser', 'Import and normalize')}</button></>}</>}
       {rawItems.map((item) => <article className="conflict" key={item.id}><strong>{item.format} · {item.record_count} · {item.unit}</strong><code>{item.records_sha256}</code><p className="muted">{displayDate(item.created_at, language)}</p><div className="button-row"><button type="button" className="secondary" disabled={!online || busy} onClick={() => void showRecords(item, 0)}>{text(language, 'Voir les enregistrements', 'View records')}</button><button type="button" className="secondary" disabled={!online || busy} onClick={() => void download(`/api/raw-data/${item.id}/source`, `qserve-raw-${item.id}`)}>{text(language, 'Source originale', 'Original source')}</button></div></article>)}
       {recordItem && <div className="data-viewer"><p role="status">{recordStart}–{recordEnd} {text(language, 'sur', 'of')} {recordTotal}</p>{records.length > 0 && <pre className="data-preview" tabIndex={0} aria-label={text(language, 'Enregistrements bruts', 'Raw records')}>{JSON.stringify(records, null, 2)}</pre>}<div className="button-row"><button type="button" className="secondary" disabled={!online || busy || recordOffset === 0} onClick={() => void showRecords(recordItem, Math.max(0, recordOffset - RAW_PAGE_SIZE))}>{text(language, 'Précédent', 'Previous')}</button><button type="button" className="secondary" disabled={!online || busy || recordEnd >= recordTotal} onClick={() => void showRecords(recordItem, recordOffset + RAW_PAGE_SIZE)}>{text(language, 'Suivant', 'Next')}</button></div></div>}
     </form>
@@ -245,5 +385,5 @@ export default function OperationsPanel({ session, online, language, protocolId 
 }
 
 function AlertAssets({ title, assets, language }: { title: string; assets: Asset[]; language: Language }) {
-  return <div><h3>{title} ({assets.length})</h3>{assets.slice(0, 10).map((asset) => <p key={asset.id}>{asset.code} — {asset.name} · {displayDate(asset.qualification_due_at ?? asset.calibration_valid_until, language)}</p>)}</div>;
+  return <div><h3>{title} ({assets.length})</h3>{assets.slice(0, 10).map((asset) => <p key={asset.id}>{asset.code} — {asset.name} · {displayDate(asset.qualification_due_at ?? asset.calibration_valid_until, language)} · {text(language, 'Seuils', 'Thresholds')} {(asset.alert_thresholds ?? [90, 30, 7]).join('/')}</p>)}</div>;
 }

@@ -21,6 +21,7 @@ function loadTypeScript(relativePath) {
 }
 
 const { evaluateExpression, evaluateAcceptance } = loadTypeScript('frontend/src/lib/acceptance.ts');
+const { validateFieldValue, validateProtocolContent } = loadTypeScript('frontend/src/lib/fields.ts');
 const { canonicalize } = loadTypeScript('frontend/src/lib/canonical.ts');
 const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const mismatches = [];
@@ -28,17 +29,27 @@ const mismatches = [];
 for (const item of cases) {
   let actual;
   try {
-    const result = item.kind === 'expression'
-      ? evaluateExpression(item.expression, item.value)
-      : evaluateAcceptance(item.rule, item.value);
-    actual = { result, canonical: canonicalize(result) };
+    if (item.kind === 'field') {
+      validateFieldValue(item.step, item.value, item.allow_null ?? false);
+      actual = { valid: true };
+    } else if (item.kind === 'template') {
+      validateProtocolContent(item.content);
+      actual = { valid: true };
+    } else {
+      const result = item.kind === 'expression'
+        ? evaluateExpression(item.expression, item.value)
+        : evaluateAcceptance(item.rule, item.value);
+      actual = { result, canonical: canonicalize(result) };
+    }
   } catch (error) {
-    actual = { error: error.constructor.name };
+    actual = { error: error.constructor.name, valid: false };
   }
   const expected = item.expected;
-  const matches = expected.error
-    ? Boolean(actual.error)
-    : !actual.error && actual.canonical === expected.canonical;
+  const matches = item.kind === 'field' || item.kind === 'template'
+    ? actual.valid === expected.valid
+    : expected.error
+      ? Boolean(actual.error)
+      : !actual.error && actual.canonical === expected.canonical;
   if (!matches) mismatches.push({ item, actual });
 }
 

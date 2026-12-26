@@ -10,14 +10,19 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.canonical import canonical_json
-from app.services.acceptance import evaluate_acceptance, evaluate_expression
+from app.services.acceptance import (
+    evaluate_acceptance,
+    evaluate_expression,
+    validate_template_content,
+)
+from app.services.fields import validate_field_value
 
 
 def expression_case(expression: str, value: Any) -> dict[str, Any]:
     try:
         result = evaluate_expression(expression, value)
         expected = {"result": result, "canonical": canonical_json(result).decode()}
-    except Exception as exc:
+    except (ArithmeticError, TypeError, ValueError, SyntaxError, RecursionError) as exc:
         expected = {"error": type(exc).__name__}
     return {
         "kind": "expression",
@@ -108,6 +113,29 @@ def build_cases() -> list[dict[str, Any]]:
                     "value": value,
                     "expected": {"result": result, "canonical": canonical_json(result).decode()},
                 }
+            )
+    fixtures = ROOT / "frontend" / "tests"
+    for case in json.loads((fixtures / "field-cases.json").read_text()):
+        try:
+            validate_field_value(
+                case["step"], case["value"], allow_null=case.get("allow_null", False)
+            )
+            valid = True
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        assert valid is case["valid"], case
+        cases.append({"kind": "field", **case, "expected": {"valid": valid}})
+    template_cases = json.loads((fixtures / "template-cases.json").read_text())
+    for expected_valid, contents in ((True, template_cases["valid"]), (False, template_cases["invalid"])):
+        for content in contents:
+            try:
+                validate_template_content(content)
+                valid = True
+            except (KeyError, TypeError, ValueError, SyntaxError):
+                valid = False
+            assert valid is expected_valid, content
+            cases.append(
+                {"kind": "template", "content": content, "expected": {"valid": valid}}
             )
     return cases
 

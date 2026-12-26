@@ -47,6 +47,10 @@ def main() -> None:
                 "key": "visual",
                 "type": "list",
                 "labels": {"fr": "Contrôle visuel", "en": "Visual check"},
+                "options": [
+                    {"value": "OK", "labels": {"fr": "Conforme", "en": "Conformant"}},
+                    {"value": "KO", "labels": {"fr": "Non conforme", "en": "Non-conformant"}},
+                ],
                 "acceptance": {"operator": "eq", "value": "OK"},
             },
             {

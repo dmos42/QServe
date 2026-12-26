@@ -9,15 +9,15 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Response
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.db import get_db
-from app.dependencies import AuthContext, authorize, authorize_any, get_auth_context
+from app.dependencies import AuthContext, authorize, authorize_any, authorize_site, get_auth_context
 from app.models import Asset, Protocol
-from app.routers.common import can
-from app.routers.operations import dashboard_data
+from app.services.requalification import iter_due_assets
+from app.services.scopes import permission_scope, requested_scope
 from app.services.spreadsheet import spreadsheet_cell
 
 router = APIRouter(prefix="/api/exports", tags=["exports"])
@@ -73,12 +73,32 @@ def export_assets(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> Response:
-    authorize(context, "asset.read", site_id)
-    assets = db.scalars(
-        select(Asset)
-        .where(Asset.site_id == site_id, Asset.deleted_at.is_(None))
-        .order_by(Asset.code)
-    ).all()
+    authorize_site(context, "asset.read", site_id)
+    assets: list[Asset] = []
+    cursor: tuple[str, UUID] | None = None
+    while True:
+        statement = (
+            select(Asset)
+            .where(
+                Asset.site_id == site_id,
+                Asset.deleted_at.is_(None),
+                permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
+            )
+            .order_by(Asset.code, Asset.id)
+            .limit(500)
+        )
+        if cursor is not None:
+            statement = statement.where(
+                or_(
+                    Asset.code > cursor[0],
+                    and_(Asset.code == cursor[0], Asset.id > cursor[1]),
+                )
+            )
+        page = db.scalars(statement).all()
+        assets.extend(page)
+        if len(page) < 500:
+            break
+        cursor = (page[-1].code, page[-1].id)
     rows = [
         [
             asset.code,
@@ -90,11 +110,13 @@ def export_assets(
             str(asset.qualification_status),
             asset.qualification_due_at.isoformat() if asset.qualification_due_at else None,
             asset.calibration_valid_until.isoformat() if asset.calibration_valid_until else None,
+            asset.requalification_months,
+            asset.risk_class,
+            json.dumps(asset.alert_thresholds),
             asset.version,
             json.dumps(asset.attributes, ensure_ascii=False),
         ]
         for asset in assets
-        if can(context, "asset.read", asset.site_id, asset.domain)
     ]
     record_audit(
         db,
@@ -120,6 +142,9 @@ def export_assets(
             "qualification_status",
             "qualification_due_at",
             "calibration_valid_until",
+            "requalification_months",
+            "risk_class",
+            "alert_thresholds",
             "version",
             "attributes",
         ],
@@ -137,13 +162,31 @@ def export_protocols(
 ) -> Response:
     authorize_any(context, "protocol.read")
     if site_id is not None:
-        authorize(context, "protocol.read", site_id, domain)
-    statement = select(Protocol).order_by(Protocol.code)
-    if site_id is not None:
-        statement = statement.where(Protocol.site_id == site_id)
-    if domain is not None:
-        statement = statement.where(Protocol.domain == domain)
-    protocols = db.scalars(statement).all()
+        authorize_site(context, "protocol.read", site_id)
+    protocols: list[Protocol] = []
+    cursor: tuple[str, UUID] | None = None
+    while True:
+        statement = (
+            select(Protocol)
+            .where(
+                permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+                *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
+            )
+            .order_by(Protocol.code, Protocol.id)
+            .limit(500)
+        )
+        if cursor is not None:
+            statement = statement.where(
+                or_(
+                    Protocol.code > cursor[0],
+                    and_(Protocol.code == cursor[0], Protocol.id > cursor[1]),
+                )
+            )
+        page = db.scalars(statement).all()
+        protocols.extend(page)
+        if len(page) < 500:
+            break
+        cursor = (page[-1].code, page[-1].id)
     rows = [
         [
             protocol.code,
@@ -161,7 +204,6 @@ def export_protocols(
             protocol.workflow_hash,
         ]
         for protocol in protocols
-        if can(context, "protocol.read", protocol.site_id, protocol.domain)
     ]
     record_audit(
         db,
@@ -200,7 +242,7 @@ def export_protocols(
 def export_requalification(
     site_id: UUID | None = None,
     domain: str | None = Query(default=None, max_length=80),
-    days: int = Query(default=30, ge=0, le=365),
+    days: int = Query(default=30, ge=0, le=3650),
     format: str = Query(pattern="^(csv|xlsx)$"),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
@@ -208,25 +250,21 @@ def export_requalification(
     authorize_any(context, "search.read")
     if site_id is not None:
         authorize(context, "search.read", site_id, domain)
-    dashboard = dashboard_data(db, context, site_id, domain, days, limit=None)
     rows: list[list[Any]] = []
-    for kind in ("requalification", "calibration"):
-        for asset in dashboard[kind]:
-            due = (
-                asset["qualification_due_at"]
-                if kind == "requalification"
-                else asset["calibration_valid_until"]
-            )
-            rows.append(
-                [
-                    kind,
-                    asset["code"],
-                    asset["name"],
-                    asset["domain"],
-                    due,
-                    asset["qualification_status"],
-                ]
-            )
+    for asset, kind, due in iter_due_assets(db, context, site_id, domain, days):
+        rows.append(
+            [
+                kind,
+                asset.code,
+                asset.name,
+                asset.domain,
+                due.isoformat(),
+                asset.qualification_status,
+                asset.risk_class,
+                asset.requalification_months,
+                json.dumps(asset.alert_thresholds),
+            ]
+        )
     record_audit(
         db,
         "export.created",
@@ -241,6 +279,16 @@ def export_requalification(
     return export_response(
         "requalification",
         format,
-        ["alert_type", "code", "name", "domain", "due_at", "qualification_status"],
+        [
+            "alert_type",
+            "code",
+            "name",
+            "domain",
+            "due_at",
+            "qualification_status",
+            "risk_class",
+            "requalification_months",
+            "alert_thresholds",
+        ],
         rows,
     )

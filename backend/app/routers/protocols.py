@@ -14,6 +14,7 @@ from app.db import get_db
 from app.dependencies import AuthContext, authorize, authorize_any, get_auth_context
 from app.models import (
     Asset,
+    DeviationStatus,
     DocumentTemplate,
     OfflinePackage,
     Protocol,
@@ -35,7 +36,9 @@ from app.schemas import (
     template_payload,
 )
 from app.security import as_utc
+from app.services.acceptance import validate_template_content
 from app.services.execution import create_result, latest_result, result_payload
+from app.services.fields import resolve_prefill, validate_field_value
 from app.services.rate_limit import authenticated_rate_limit
 from app.services.scopes import permission_scope, requested_scope
 from app.services.signatures import create_signature, signature_payload
@@ -47,6 +50,10 @@ router = APIRouter(prefix="/api/protocols", tags=["protocols"])
 
 
 def deviation_payload(deviation: Any) -> dict[str, Any]:
+    status = (
+        deviation.status.value if hasattr(deviation.status, "value") else deviation.status
+    )
+    due_at = deviation.due_at
     return {
         "id": str(deviation.id),
         "protocol_id": str(deviation.protocol_id),
@@ -54,15 +61,19 @@ def deviation_payload(deviation: Any) -> dict[str, Any]:
         "description": deviation.description,
         "impact": deviation.impact,
         "justification": deviation.justification,
-        "status": deviation.status.value
-        if hasattr(deviation.status, "value")
-        else deviation.status,
+        "status": status,
         "version": deviation.version,
         "external_reference": deviation.external_reference,
         "created_by": str(deviation.created_by),
         "approved_by": str(deviation.approved_by) if deviation.approved_by else None,
         "approved_at": deviation.approved_at.isoformat() if deviation.approved_at else None,
         "rejection_reason": deviation.rejection_reason,
+        "due_at": due_at.isoformat() if due_at else None,
+        "is_overdue": bool(
+            due_at and status == DeviationStatus.OPEN and as_utc(due_at) <= utcnow()
+        ),
+        "created_at": deviation.created_at.isoformat(),
+        "updated_at": deviation.updated_at.isoformat(),
     }
 
 
@@ -175,6 +186,24 @@ def create_protocol(
         )
     snapshot = deepcopy(workflow.definition) if workflow is not None else None
     content = deepcopy(template.content)
+    try:
+        validate_template_content(content)
+        prefill_values: dict[str, Any] = {}
+        for step in content["steps"]:
+            prefill = step.get("prefill")
+            if prefill is None:
+                continue
+            if (
+                prefill["source"] == "parent"
+                and asset.parent is not None
+                and asset.parent.deleted_at is not None
+            ):
+                raise ValueError("Prefill parent is retired")
+            value = resolve_prefill(prefill, asset, asset.parent, asset.site)
+            validate_field_value(step, value)
+            prefill_values[step["key"]] = value
+    except (KeyError, TypeError, ValueError, SyntaxError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid template or prefill: {exc}") from exc
     protocol = Protocol(
         code=payload.code or f"QS-{uuid4().hex[:12].upper()}",
         template_id=template.id,
@@ -187,9 +216,10 @@ def create_protocol(
         domain=asset.domain,
         status=ProtocolStatus.DRAFT,
         content=content,
+        prefill_values=prefill_values,
         content_hash=hash_value(content),
         created_by=context.user.id,
-        requalification_months=payload.requalification_months,
+        requalification_months=payload.requalification_months or asset.requalification_months,
     )
     db.add(protocol)
     db.flush()

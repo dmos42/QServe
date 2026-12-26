@@ -52,7 +52,22 @@ class SiteCreate(InputModel):
     name: str = Field(min_length=1, max_length=200)
 
 
-class AssetCreate(InputModel):
+class AssetPolicy(InputModel):
+    alert_thresholds: list[int] | None = Field(default=None, min_length=1, max_length=8)
+
+    @field_validator("alert_thresholds")
+    @classmethod
+    def validate_alert_thresholds(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if any(day < 1 or day > 3650 for day in value):
+            raise ValueError("Alert thresholds must be between 1 and 3650 days")
+        if len(value) != len(set(value)):
+            raise ValueError("Alert thresholds must be unique")
+        return sorted(value, reverse=True)
+
+
+class AssetCreate(AssetPolicy):
     site_id: UUID
     parent_id: UUID | None = None
     asset_type: str = Field(min_length=1, max_length=50)
@@ -61,15 +76,19 @@ class AssetCreate(InputModel):
     domain: str = Field(min_length=1, max_length=80)
     qualification_due_at: datetime | None = None
     calibration_valid_until: datetime | None = None
+    requalification_months: int | None = Field(default=None, ge=1, le=120)
+    risk_class: str | None = Field(default=None, pattern="^(low|medium|high|critical)$")
     attributes: dict[str, Any] = Field(default_factory=dict)
 
 
-class AssetUpdate(InputModel):
+class AssetUpdate(AssetPolicy):
     version: int = Field(ge=1)
     name: str | None = Field(default=None, min_length=1, max_length=250)
     parent_id: UUID | None = None
     qualification_due_at: datetime | None = None
     calibration_valid_until: datetime | None = None
+    requalification_months: int | None = Field(default=None, ge=1, le=120)
+    risk_class: str | None = Field(default=None, pattern="^(low|medium|high|critical)$")
     attributes: dict[str, Any] | None = None
     change_reason: str = Field(min_length=3, max_length=1000)
 
@@ -105,7 +124,7 @@ class ProtocolStatusChange(InputModel):
 
 class ResultInput(InputModel):
     step_key: str = Field(min_length=1, max_length=100)
-    value: Any
+    value: Any = None
     base_version: int = Field(default=0, ge=0)
     device_id: str | None = Field(default=None, max_length=120)
     device_time: datetime | None = None
@@ -120,6 +139,7 @@ class DeviationCreate(InputModel):
     impact: dict[str, Any] = Field(default_factory=dict)
     justification: str = Field(min_length=3, max_length=5000)
     external_reference: str | None = Field(default=None, max_length=120)
+    due_at: datetime | None = None
     device_id: str | None = Field(default=None, max_length=120)
     device_time: datetime | None = None
 
@@ -266,6 +286,9 @@ def asset_payload(asset: Asset) -> dict[str, Any]:
         "calibration_valid_until": asset.calibration_valid_until.isoformat()
         if asset.calibration_valid_until
         else None,
+        "requalification_months": asset.requalification_months,
+        "risk_class": asset.risk_class,
+        "alert_thresholds": asset.alert_thresholds,
         "attributes": asset.attributes,
         "version": asset.version,
         "deleted_at": asset.deleted_at.isoformat() if asset.deleted_at else None,
@@ -303,6 +326,7 @@ def protocol_payload(protocol: Protocol) -> dict[str, Any]:
         "status": enum_value(protocol.status),
         "version": protocol.version,
         "content": protocol.content,
+        "prefill_values": protocol.prefill_values,
         "content_hash": protocol.content_hash,
         "created_by": str(protocol.created_by),
         "current_step": protocol.current_step,

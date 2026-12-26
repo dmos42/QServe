@@ -4,6 +4,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from threading import Barrier, BrokenBarrierError, Lock
 from uuid import UUID, uuid4
@@ -29,6 +30,8 @@ from app.models import (
     AuditChain,
     AuditEvent,
     AuthSession,
+    Deviation,
+    DeviationStatus,
     DocumentTemplate,
     Notification,
     Protocol,
@@ -43,8 +46,11 @@ from app.models import (
     WorkflowTask,
     utcnow,
 )
+from app.routers.operations import dashboard_data
 from app.schemas import TaskComplete
 from app.services.rate_limit import atomic_bucket_count, window_start
+from app.services.requalification import iter_due_assets
+from app.services.search import search_records
 from app.services.signing import get_signing_service
 from app.services.workflow import change_status
 
@@ -76,7 +82,7 @@ def postgresql() -> Iterator[Engine]:
 def test_postgresql_migrations_and_immutable_audit(postgresql: Engine) -> None:
     with postgresql.connect() as connection:
         revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-        assert revision == "0009_concurrency_hardening"
+        assert revision == "0012_alert_thresholds"
         event_id = connection.execute(
             insert(AuditEvent)
             .values(
@@ -586,3 +592,158 @@ def test_postgresql_concurrent_task_completion_has_one_winner(
         assert task is not None
         assert task.status == "completed"
         assert task.version == 2
+
+
+def test_postgresql_search_keyset_and_json_cast(postgresql: Engine) -> None:
+    prefix = uuid4().hex[:10]
+    needle = f"needle-{prefix}"
+    with Session(postgresql) as db:
+        owner_id, _ = create_identity(db, prefix)
+        owner = db.get(User, UUID(owner_id))
+        assert owner is not None
+        site = Site(code=f"{prefix}-search", name="Search site")
+        db.add(site)
+        db.flush()
+        db.add_all(
+            [
+                Asset(
+                    site_id=site.id,
+                    asset_type="equipment",
+                    code=f"{prefix}-{index:04d}",
+                    name=needle,
+                    domain="equipment",
+                    attributes={"needle": needle},
+                    created_by=owner.id,
+                )
+                for index in range(205)
+            ]
+        )
+        db.commit()
+        context = auth_context(db, owner_id)
+        after = None
+        codes: list[str] = []
+        pages = 0
+        while True:
+            payload = search_records(db, context, needle, None, None, 100, after)
+            codes.extend(
+                item["code"] for item in payload["results"] if item["type"] == "asset"
+            )
+            pages += 1
+            if not payload["has_more"]:
+                break
+            after = payload["next_after"]
+            assert after is not None
+        assert pages == 3
+        assert len(codes) == 205
+        assert len(set(codes)) == 205
+        assert codes == sorted(codes)
+
+
+def test_postgresql_due_asset_keyset_and_thresholds(postgresql: Engine) -> None:
+    prefix = uuid4().hex[:10]
+    with Session(postgresql) as db:
+        owner_id, _ = create_identity(db, prefix)
+        owner = db.get(User, UUID(owner_id))
+        assert owner is not None
+        site = Site(code=f"{prefix}-due", name="Due site")
+        db.add(site)
+        db.flush()
+        due = utcnow() + timedelta(days=10)
+        expected = [f"{prefix}-due-{index:04d}" for index in range(505)]
+        db.add_all(
+            [
+                Asset(
+                    site_id=site.id,
+                    asset_type="equipment",
+                    code=code,
+                    name="Due asset",
+                    domain="equipment",
+                    qualification_due_at=due,
+                    alert_thresholds=[90, 30, 7],
+                    attributes={},
+                    created_by=owner.id,
+                )
+                for code in expected
+            ]
+        )
+        db.add(
+            Asset(
+                site_id=site.id,
+                asset_type="equipment",
+                code=f"{prefix}-hidden",
+                name="Hidden due asset",
+                domain="other",
+                qualification_due_at=due,
+                alert_thresholds=[90, 30, 7],
+                attributes={},
+                created_by=owner.id,
+            )
+        )
+        db.commit()
+        context = auth_context(db, owner_id)
+        rows = list(
+            iter_due_assets(
+                db,
+                context,
+                site.id,
+                "equipment",
+                30,
+                kinds=("requalification",),
+                page_size=500,
+            )
+        )
+        codes = [asset.code for asset, _, _ in rows]
+        assert codes == expected
+        assert len(set(codes)) == 505
+        assert all(asset.alert_thresholds == [90, 30, 7] for asset, _, _ in rows)
+
+
+def test_postgresql_dashboard_duration_aggregates(postgresql: Engine) -> None:
+    prefix = uuid4().hex[:10]
+    with Session(postgresql) as db:
+        owner_id, signer_id = create_identity(db, prefix)
+        protocol_id, _ = create_protocol_record(db, owner_id, prefix)
+        now = utcnow()
+        db.add(
+            WorkflowTask(
+                protocol_id=UUID(protocol_id),
+                stage="in_review",
+                step_key="review",
+                position=0,
+                assignee_id=UUID(signer_id),
+                status="completed",
+                mode="parallel",
+                delegable=True,
+                signature_required=False,
+                definition={},
+                due_at=now - timedelta(hours=1),
+                completed_at=now - timedelta(minutes=30),
+                created_by=UUID(owner_id),
+                created_at=now - timedelta(hours=2),
+                updated_at=now - timedelta(minutes=30),
+            )
+        )
+        db.add(
+            Deviation(
+                protocol_id=UUID(protocol_id),
+                step_key="review",
+                description="Approved deviation",
+                impact={},
+                justification="Approved assessment",
+                status=DeviationStatus.APPROVED,
+                created_by=UUID(owner_id),
+                approved_by=UUID(signer_id),
+                approved_at=now - timedelta(hours=1),
+                created_at=now - timedelta(hours=2),
+                updated_at=now - timedelta(hours=1),
+            )
+        )
+        db.commit()
+        protocol = db.get(Protocol, UUID(protocol_id))
+        assert protocol is not None
+        payload = dashboard_data(
+            db, auth_context(db, owner_id), protocol.site_id, None, 30, 100
+        )
+        assert payload["task_stages"][0]["average_completion_seconds"] == pytest.approx(5400.0)
+        assert payload["deviation_metrics"]["average_closure_seconds"] == pytest.approx(3600.0)
+        assert payload["counts"]["closed_deviations"] == 1

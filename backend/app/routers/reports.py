@@ -1,7 +1,7 @@
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -13,7 +13,13 @@ from app.dependencies import AuthContext, authorize, get_auth_context, user_has_
 from app.models import ProtocolStatus, Report
 from app.routers.common import get_protocol
 from app.schemas import ReportCreate
-from app.services.reports import build_dossier, create_report, report_payload, verify_report_pdf
+from app.services.reports import (
+    build_dossier,
+    create_report,
+    propose_conclusion,
+    report_payload,
+    verify_report_pdf,
+)
 from app.services.workflow import change_status
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
@@ -31,6 +37,18 @@ def list_protocol_reports(
         select(Report).where(Report.protocol_id == protocol.id).order_by(Report.version.desc())
     ).all()
     return [report_payload(report) for report in reports]
+
+
+@router.get("/protocols/{protocol_id}/conclusion")
+def get_conclusion_proposal(
+    protocol_id: UUID,
+    language: str = Query(default="fr", pattern="^(fr|en)$"),
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    protocol = get_protocol(db, protocol_id)
+    authorize(context, "report.read", protocol.site_id, protocol.domain)
+    return propose_conclusion(db, protocol, language)
 
 
 @router.post("/protocols/{protocol_id}", status_code=201)

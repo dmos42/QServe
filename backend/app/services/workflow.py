@@ -13,6 +13,7 @@ from app.models import (
 )
 from app.services.concurrency import lock_protocol
 from app.services.notifications import notify_protocol_status
+from app.services.signatures import verify_signature
 from app.services.workflow_tasks import assert_stage_tasks, create_tasks_for_stage
 
 TRANSITIONS: dict[ProtocolStatus, set[ProtocolStatus]] = {
@@ -86,9 +87,18 @@ def change_status(
         raise HTTPException(status_code=403, detail="Creator cannot approve this record")
     if target == ProtocolStatus.CLOSED:
         assert_closeable(db, protocol)
-    if target in {ProtocolStatus.REJECTED, ProtocolStatus.SUSPENDED} and not (
-        reason and reason.strip()
-    ):
+    backward = (current, target) in {
+        (ProtocolStatus.IN_REVIEW, ProtocolStatus.DRAFT),
+        (ProtocolStatus.SUSPENDED, ProtocolStatus.IN_PROGRESS),
+        (ProtocolStatus.RESULTS_REVIEW, ProtocolStatus.IN_PROGRESS),
+        (ProtocolStatus.REPORT_DRAFT, ProtocolStatus.RESULTS_REVIEW),
+        (ProtocolStatus.REPORT_REVIEW, ProtocolStatus.REPORT_DRAFT),
+        (ProtocolStatus.REJECTED, ProtocolStatus.DRAFT),
+    }
+    if (
+        target in {ProtocolStatus.REJECTED, ProtocolStatus.SUSPENDED, ProtocolStatus.CLOSED}
+        or backward
+    ) and not (reason and reason.strip()):
         raise HTTPException(status_code=422, detail="A reason is required")
     protocol.status = target
     protocol.version += 1
@@ -114,13 +124,19 @@ def change_status(
 def has_signature(
     db: Session, entity_type: str, entity_id: object, meaning: str
 ) -> Signature | None:
-    return db.scalar(
-        select(Signature).where(
+    signature = db.scalar(
+        select(Signature)
+        .where(
             Signature.entity_type == entity_type,
             Signature.entity_id == str(entity_id),
             Signature.meaning == meaning,
         )
+        .order_by(Signature.signed_at.desc())
+        .limit(1)
     )
+    if signature is None:
+        return None
+    return signature if verify_signature(db, signature)["valid"] else None
 
 
 def assert_closeable(db: Session, protocol: Protocol) -> None:

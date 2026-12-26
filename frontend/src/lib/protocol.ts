@@ -1,6 +1,7 @@
 import type { JsonValue, LocalResult, ProtocolStep, SignedPackage, SyncEvent, SyncReceipt } from '../types';
 import { ApiError, OfflineError, packageRequest, syncRequest, uploadAttachmentRequest } from './api';
 import { evaluateAcceptance, validateAcceptanceRule } from './acceptance';
+import { validateFieldValue, validateProtocolContent } from './fields';
 import { canonicalDate, chainHash, sha256Hex, syncEventBody, ZERO_HASH } from './canonical';
 import { publicKeyId, verifySignedPayload } from './crypto';
 import type { AttachmentRecord, OutboxRecord, QServeDatabase } from './db';
@@ -28,11 +29,16 @@ function assertPackage(session: SessionManager, signed: SignedPackage, protocolI
   if (protocolId && signed.payload.protocol.id !== protocolId) throw new Error('Protocol mismatch');
   if (signed.payload.protocol.asset_id !== signed.payload.asset.id) throw new Error('Asset mismatch');
   if (signed.payload.protocol.content_hash !== signed.payload.template.content_hash) throw new Error('Template snapshot mismatch');
+  validateProtocolContent(signed.payload.template.content);
+  validateProtocolContent(signed.payload.protocol.content);
   const keys = new Set<string>();
   for (const step of signed.payload.protocol.content.steps) {
-    if (keys.has(step.key) || !step.labels.fr || !step.labels.en) throw new Error('Invalid protocol step');
+    if (keys.has(step.key)) throw new Error('Invalid protocol step');
     keys.add(step.key);
     if (step.acceptance) validateAcceptanceRule(step.acceptance);
+    if (signed.payload.protocol.prefill_values && Object.prototype.hasOwnProperty.call(signed.payload.protocol.prefill_values, step.key)) {
+      validateFieldValue(step, signed.payload.protocol.prefill_values[step.key]);
+    }
   }
 }
 
@@ -97,10 +103,19 @@ export async function saveResult(session: SessionManager, db: QServeDatabase, si
   const key = session.requireKey();
   const status = await localStatus(session, db, signed);
   if (status !== 'in_progress') throw new Error('Protocol is not in execution');
+  const existing = (await db.listResults(key, user.id, session.deviceId, signed.payload.protocol.id)).filter((item) => !item.cancelled).sort((a, b) => b.version - a.version);
+  if (signed.payload.protocol.content.execution_order === 'sequential') {
+    const position = signed.payload.protocol.content.steps.findIndex((item) => item.key === step.key);
+    for (const previous of signed.payload.protocol.content.steps.slice(0, position)) {
+      if (!existing.some((item) => item.stepKey === previous.key)) {
+        throw new Error(`Previous step ${previous.key} is incomplete`);
+      }
+    }
+  }
+  validateFieldValue(step, value);
   const acceptanceStatus = evaluateAcceptance(step.acceptance, value);
   if (acceptanceStatus === 'error') throw new Error('Invalid value or acceptance rule');
-  const existing = (await db.listResults(key, user.id, session.deviceId, signed.payload.protocol.id)).filter((item) => item.stepKey === step.key && !item.cancelled).sort((a, b) => b.version - a.version);
-  const latest = existing[0];
+  const latest = existing.find((item) => item.stepKey === step.key);
   if (latest && !correctionReason) throw new Error('Correction reason is required');
   const baseVersion = latest?.version ?? 0;
   const previousHash = await db.getChainHash(user.id, session.deviceId);
@@ -138,7 +153,7 @@ export async function saveResult(session: SessionManager, db: QServeDatabase, si
   return { event, result };
 }
 
-export async function createDeviation(session: SessionManager, db: QServeDatabase, signed: SignedPackage, input: { stepKey?: string; description: string; justification: string; impact: Record<string, JsonValue>; externalReference?: string }): Promise<SyncEvent> {
+export async function createDeviation(session: SessionManager, db: QServeDatabase, signed: SignedPackage, input: { stepKey?: string; description: string; justification: string; impact: Record<string, JsonValue>; externalReference?: string; dueAt?: string }): Promise<SyncEvent> {
   assertOfflineAccess(session, signed);
   const user = session.requireUser();
   const key = session.requireKey();
@@ -156,6 +171,7 @@ export async function createDeviation(session: SessionManager, db: QServeDatabas
       justification: input.justification,
       impact: input.impact,
       external_reference: input.externalReference ?? null,
+      due_at: input.dueAt ?? null,
     },
     device_time: canonicalDate(new Date()),
     previous_client_hash: previousHash,

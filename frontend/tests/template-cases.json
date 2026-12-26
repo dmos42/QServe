@@ -1,0 +1,17 @@
+{
+  "valid": [
+    {"steps":[{"key":"reading","type":"number","labels":{"fr":"Lecture","en":"Reading"},"prefill":{"source":"asset","field":"attribute","attribute":"target"}}],"instrument_policy":"block","execution_order":"sequential","report":{"title":{"fr":"Rapport IQ","en":"IQ report"},"introduction":{"fr":"Intro FR","en":"Intro EN"}}},
+    {"steps":[{"key":"choice","type":"list","labels":{"fr":"Choix","en":"Choice"},"options":[{"value":"OK","labels":{"fr":"Oui","en":"Yes"}}]}]}
+  ],
+  "invalid": [
+    {"steps":[{"key":"choice","type":"list","labels":{"fr":"Choix","en":"Choice"}}]},
+    {"steps":[{"key":"choice","type":"list","labels":{"fr":"Choix","en":"Choice"},"options":[{"value":"OK","labels":{"fr":"Oui","en":"Yes"}}],"columns":[]}]},
+    {"steps":[{"key":"table","type":"table","labels":{"fr":"Tableau","en":"Table"}}]},
+    {"steps":[{"key":"reading","type":"number","labels":{"fr":"Lecture","en":"Reading"},"prefill":{"source":"site","field":"domain"}}]},
+    {"steps":[{"key":"reading","type":"number","labels":{"fr":"Lecture","en":"Reading"},"unknown":true}]},
+    {"steps":[{"key":"reading","type":"number","labels":{"fr":"Lecture","en":"Reading"}}],"instrument_policy":"invalid"},
+    {"steps":[{"key":"reading","type":"number","labels":{"fr":"Lecture","en":"Reading"}}],"execution_order":"invalid"},
+    {"steps":[{"key":"reading","type":"number","labels":{"fr":"Lecture","en":"Reading"}}],"report":{"title":{"fr":"Titre","en":"Title"}}},
+    {"steps":[]}
+  ]
+}

@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.models import Report
 from app.services.reports import verify_report_pdf
-from tests.conftest import PASSWORD, Environment, create_running_protocol
+from tests.conftest import PASSWORD, Environment, create_running_protocol, template_content
 
 
 def post_result(
@@ -31,7 +31,15 @@ def post_result(
 
 
 def test_complete_report_and_inspection_dossier(env: Environment) -> None:
-    protocol, asset = create_running_protocol(env)
+    content = template_content()
+    content["report"] = {
+        "title": {"fr": "Rapport IQ/OQ contrôlé", "en": "Controlled IQ/OQ report"},
+        "introduction": {
+            "fr": "Introduction bilingue contrôlée",
+            "en": "Controlled bilingual introduction",
+        },
+    }
+    protocol, asset = create_running_protocol(env, content)
     protocol_id = protocol["id"]
     temperature = post_result(env, protocol_id, "temperature", 21.5)
     pressure = post_result(env, protocol_id, "pressure", 2)
@@ -95,6 +103,8 @@ def test_complete_report_and_inspection_dossier(env: Environment) -> None:
     )
     assert created.status_code == 201, created.text
     report = created.json()
+    assert report["proposed_conclusion"]["code"] == "non_conformant_with_approved_deviation"
+    assert report["proposed_conclusion"]["label"] == "Non conforme avec écart approuvé"
     listing = env.client.get(
         f"/api/reports/protocols/{protocol_id}", headers=env.headers("author")
     )
@@ -102,7 +112,7 @@ def test_complete_report_and_inspection_dossier(env: Environment) -> None:
     assert [item["id"] for item in listing.json()] == [report["id"]]
     closed = env.client.post(
         f"/api/protocols/{protocol_id}/status",
-        json={"target": "closed", "password": PASSWORD},
+        json={"target": "closed", "reason": "Qualification review completed", "password": PASSWORD},
         headers=env.headers("approver"),
     )
     assert closed.status_code == 200, closed.text
@@ -123,6 +133,10 @@ def test_complete_report_and_inspection_dossier(env: Environment) -> None:
     text = "\n".join(page.extract_text() or "" for page in reader.pages)
     assert "Approver" in text
     assert "approval" in text
+    assert "Rapport IQ/OQ contrôlé" in text
+    assert "Introduction bilingue contrôlée" in text
+    assert "Conclusion proposée par le système" in text
+    assert "Non conforme avec écart approuvé" in text
     assert "raw-logger.csv" in reader.attachments
     dossier = env.client.get(f"/api/reports/{report['id']}/dossier", headers=env.headers("auditor"))
     assert dossier.status_code == 200, dossier.text
@@ -186,7 +200,7 @@ def test_open_deviation_prevents_closure(env: Environment) -> None:
     assert created.status_code == 201, created.text
     closed = env.client.post(
         f"/api/protocols/{protocol_id}/status",
-        json={"target": "closed", "password": PASSWORD},
+        json={"target": "closed", "reason": "Qualification review completed", "password": PASSWORD},
         headers=env.headers("approver"),
     )
     assert closed.status_code == 409
@@ -227,7 +241,7 @@ def test_report_tamper_is_detected(env: Environment) -> None:
     report_id = created.json()["id"]
     closed = env.client.post(
         f"/api/protocols/{protocol_id}/status",
-        json={"target": "closed", "password": PASSWORD},
+        json={"target": "closed", "reason": "Qualification review completed", "password": PASSWORD},
         headers=env.headers("approver"),
     )
     assert closed.status_code == 200, closed.text

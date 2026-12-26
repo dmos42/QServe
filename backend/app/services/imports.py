@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.dependencies import AuthContext, authorize
-from app.models import Asset, QualificationStatus, Site
+from app.models import Asset, QualificationStatus, Site, alert_thresholds
 from app.schemas import AssetCreate, AssetUpdate, asset_payload
 
 MAX_IMPORT_ROWS = 10_000
@@ -35,6 +35,9 @@ ASSET_FIELDS = (
     "qualification_status",
     "qualification_due_at",
     "calibration_valid_until",
+    "requalification_months",
+    "risk_class",
+    "alert_thresholds",
     "attributes",
     "version",
     "change_reason",
@@ -152,6 +155,19 @@ def _attributes(value: Any) -> dict[str, Any]:
     return value
 
 
+def _alert_thresholds(value: Any) -> list[int]:
+    if value is None or value == "":
+        return alert_thresholds()
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            value = [item.strip() for item in value.split(",") if item.strip()]
+    if not isinstance(value, list):
+        raise ValueError("alert_thresholds must be a JSON list or comma-separated days")
+    return [int(item) for item in value]
+
+
 def _uuid(value: Any, field: str) -> UUID | None:
     if value is None or value == "":
         return None
@@ -216,6 +232,11 @@ def validate_asset_rows(
             )
             status = QualificationStatus(status_value)
             attributes = _attributes(_row_value(row, fields, "attributes"))
+            months_value = _row_value(row, fields, "requalification_months")
+            requalification_months = int(months_value) if months_value is not None else None
+            risk_class = _text(_row_value(row, fields, "risk_class"))
+            risk_class = risk_class.lower() if risk_class else None
+            thresholds = _alert_thresholds(_row_value(row, fields, "alert_thresholds"))
             parent_id = _uuid(_row_value(row, fields, "parent_id"), "parent_id")
             parent_code = _text(_row_value(row, fields, "parent_code"))
             parent_code = parent_code.upper() if parent_code else None
@@ -238,6 +259,9 @@ def validate_asset_rows(
                 "calibration_valid_until": _datetime_value(
                     _row_value(row, fields, "calibration_valid_until"), "calibration_valid_until"
                 ),
+                "requalification_months": requalification_months,
+                "risk_class": risk_class,
+                "alert_thresholds": thresholds,
                 "attributes": attributes,
                 "current": current,
             }
@@ -251,6 +275,9 @@ def validate_asset_rows(
                         "parent_id": str(parent_id) if parent_id else None,
                         "qualification_due_at": normalized["qualification_due_at"],
                         "calibration_valid_until": normalized["calibration_valid_until"],
+                        "requalification_months": requalification_months,
+                        "risk_class": risk_class,
+                        "alert_thresholds": thresholds,
                         "attributes": attributes,
                         "change_reason": reason or "",
                     }
@@ -270,6 +297,9 @@ def validate_asset_rows(
                         "domain": domain,
                         "qualification_due_at": normalized["qualification_due_at"],
                         "calibration_valid_until": normalized["calibration_valid_until"],
+                        "requalification_months": requalification_months,
+                        "risk_class": risk_class,
+                        "alert_thresholds": thresholds,
                         "attributes": attributes,
                     }
                 )
@@ -395,6 +425,9 @@ def apply_asset_rows(
                     qualification_status=row["qualification_status"],
                     qualification_due_at=create.qualification_due_at,
                     calibration_valid_until=create.calibration_valid_until,
+                    requalification_months=create.requalification_months,
+                    risk_class=create.risk_class,
+                    alert_thresholds=alert_thresholds(create.alert_thresholds),
                     attributes=create.attributes,
                     created_by=context.user.id,
                 )
@@ -419,6 +452,9 @@ def apply_asset_rows(
                 current.parent_id = update.parent_id
                 current.qualification_due_at = update.qualification_due_at
                 current.calibration_valid_until = update.calibration_valid_until
+                current.requalification_months = update.requalification_months
+                current.risk_class = update.risk_class
+                current.alert_thresholds = alert_thresholds(update.alert_thresholds)
                 current.attributes = update.attributes or {}
                 current.version += 1
                 updated += 1

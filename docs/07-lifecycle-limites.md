@@ -1,6 +1,6 @@
 # Formation, changements, revalidation et limites
 
-- Version : 0.5
+- Version : 0.6
 - Date : 26 décembre 2026
 - Statut : procédures à approuver et à rendre applicables dans le QMS
 
@@ -24,14 +24,16 @@ Revalider tout ou partie du système après changement majeur, défaut de donné
 |---|---|---|
 | Révocation hors ligne | Une révocation est appliquée à la prochaine synchronisation, mais les données déjà téléchargées ne sont pas effacées à distance ; le client bloque les nouvelles mutations après expiration | Durée de grant minimale acceptable, MDM, récupération d'appareil et gestion d'incident. |
 | Appareil partagé | Les coffres sont isolés par utilisateur/appareil et la déconnexion efface les données de l'utilisateur ainsi que son espace React, sans effacer les autres coffres | Déconnexion complète entre opérateurs, contrôle MDM et procédure de perte de device. |
-| Pagination par offset | Les pages ne forment pas un snapshot transactionnel ; des écritures concurrentes peuvent déplacer les éléments entre deux chargements | Ordre stable et déduplication côté client, refresh explicite, export contrôlé pour extraction figée ; pagination keyset à évaluer si ce résidu est inacceptable. |
+| Pagination par offset | Les listings métier par offset ne forment pas un snapshot transactionnel ; des écritures concurrentes peuvent déplacer les éléments entre deux chargements. Recherche et exports utilisent désormais des curseurs keyset | Ordre stable et déduplication côté client, refresh explicite, export contrôlé ; documenter toute extraction qui doit être un snapshot figé. |
 | Enrôlement MFA hors ligne | Non implémenté | Enrôlement en ligne uniquement et nouvelle authentification avant nouveau package selon politique. |
 | SSO OIDC/SAML/LDAP | Non implémenté ; login/mot de passe local et MFA TOTP disponibles | Décision DSI/AQ, provisionnement/révocation et contrôles compensatoires avant généralisation. |
 | Row-level security PostgreSQL | Non implémentée ; scopes applicatifs appliqués en SQL | Tests d'isolation, revue des rôles DB et moins de privilèges ; décision sur une défense en profondeur supplémentaire. |
 | Loggers propriétaires | Seuls les mappings CSV/JSON/XML documentés et testés sont couverts | Spécification par modèle, unités, fuseau, intégrité et validation métrologie. |
 | PDF/A et archives | PDF/A-3B généré, mais politique de conservation et incorporation des bruts non décidée ; ZIP signés non chiffrés | Validation archives/AQ par marché, stockage privé/immuable, TLS/RBAC/gestion de clés et durée applicable. |
-| Recherche et données brutes | Recherche globale plafonnée à 100/type et 200 résultats ; chaque page de brut rehash/rescanne le fichier | Supervision des volumes, pagination globale et optimisation par index/curseur seulement avec preuves d'intégrité équivalentes. |
-| UX et accessibilité | Certains formulaires restent visibles hors rôle ; audit WCAG complet non réalisé | Autorisation serveur conservée, revue UX par rôle, clavier/screen reader/zoom 400 % et tests utilisateurs. |
+| Recherche et données brutes | Recherche keyset sur huit familles et métadonnées des bruts ; le contenu interne des fichiers de loggers n'est pas indexé en full-text. Chaque page de brut rehash/rescanne le fichier | Supervision des volumes et optimisation par index/curseur seulement avec preuves d'intégrité équivalentes ; spécifier tout besoin de recherche dans les records. |
+| UX et accessibilité | Le gating par rôle et l'autorisation serveur sont implémentés ; audit WCAG complet non réalisé | Revue UX par rôle, clavier/screen reader/zoom 400 % et tests utilisateurs. |
+| Planification des alertes | Seuils configurables et évaluation manuelle/API implémentés ; aucun scheduler interne | Planificateur interne approuvé, fuseaux, déduplication et supervision des exécutions. |
+| Source de temps fiable | Horodatage UTC de l'application ; autorité de temps/PKI RFC 3161 externe non fournie | Source de temps DSI approuvée, surveillance de dérive et décision sur l'horodatage qualifié par marché. |
 | Backup planifié | Supprimé du Compose pour éviter une copie à chaud incohérente | Fenêtre de maintenance contrôlée ; automatisation future par changement validé. |
 | Docker et Android | Compose non exécuté dans le sandbox ; APK release non signé produit par la CI, sans test device | Qualification infrastructure/appareils cibles et signature contrôlée de l'artefact. |
 | Performance | Ancien run sur 4 CPU et worker unique, antérieur à la revue finale | Rejouer sur le commit candidat, seuils approuvés, multi-worker, soak, réseau dégradé et supervision. |

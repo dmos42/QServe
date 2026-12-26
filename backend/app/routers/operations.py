@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from collections.abc import Iterator
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import and_, case, func, select
+from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.config import get_settings
@@ -32,9 +33,10 @@ from app.models import (
     utcnow,
 )
 from app.routers.attachments import attachment_payload
-from app.routers.common import can, get_protocol
+from app.routers.common import get_protocol
 from app.routers.protocols import deviation_payload
 from app.schemas import asset_payload, protocol_payload, template_payload
+from app.security import as_utc
 from app.services.execution import result_payload
 from app.services.notifications import (
     dispatch_pending,
@@ -42,7 +44,9 @@ from app.services.notifications import (
     notify_requalification_batch,
 )
 from app.services.reports import report_payload
+from app.services.requalification import current_alert_threshold, iter_due_assets
 from app.services.scopes import permission_scope, requested_scope
+from app.services.search import search_records
 from app.services.signatures import signature_payload
 from app.services.traceability import (
     build_related_entities,
@@ -79,104 +83,31 @@ def search(
     q: str = Query(min_length=1, max_length=200),
     site_id: UUID | None = None,
     domain: str | None = Query(default=None, max_length=80),
+    limit: int = Query(default=100, ge=1, le=200),
+    after: str | None = Query(default=None, max_length=2048),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize_any(context, "search.read")
     if site_id is not None:
         authorize(context, "search.read", site_id, domain)
-    pattern = f"%{q}%"
-    results: list[dict[str, Any]] = []
-    assets = db.scalars(
-        select(Asset)
-        .where(
-            Asset.deleted_at.is_(None),
-            or_(Asset.code.ilike(pattern), Asset.name.ilike(pattern)),
-            permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
-            *requested_scope(site_id, domain, Asset.site_id, Asset.domain),
-        )
-        .order_by(Asset.code)
-        .limit(100)
-    ).all()
-    for asset in assets:
-        if can(context, "asset.read", asset.site_id, asset.domain):
-            results.append(
-                {
-                    "type": "asset",
-                    "id": str(asset.id),
-                    "code": asset.code,
-                    "label": asset.name,
-                    "scope": {"site_id": str(asset.site_id), "domain": asset.domain},
-                    "record": asset_payload(asset),
-                }
-            )
-    protocols = db.scalars(
-        select(Protocol)
-        .where(
-            or_(
-                Protocol.code.ilike(pattern),
-                Protocol.domain.ilike(pattern),
-                Protocol.status.ilike(pattern),
-            ),
-            permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
-            *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
-        )
-        .order_by(Protocol.updated_at.desc())
-        .limit(100)
-    ).all()
-    for protocol in protocols:
-        if can(context, "protocol.read", protocol.site_id, protocol.domain):
-            results.append(
-                {
-                    "type": "protocol",
-                    "id": str(protocol.id),
-                    "code": protocol.code,
-                    "label": protocol.status,
-                    "scope": {"site_id": str(protocol.site_id), "domain": protocol.domain},
-                    "record": protocol_payload(protocol),
-                }
-            )
-    deviations = db.scalars(
-        select(Deviation)
-        .join(Protocol, Deviation.protocol_id == Protocol.id)
-        .options(joinedload(Deviation.protocol))
-        .where(
-            Deviation.description.ilike(pattern),
-            permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
-            *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
-        )
-        .order_by(Deviation.created_at.desc())
-        .limit(100)
-    ).all()
-    for deviation in deviations:
-        deviation_protocol = deviation.protocol
-        if can(context, "protocol.read", deviation_protocol.site_id, deviation_protocol.domain):
-            results.append(
-                {
-                    "type": "deviation",
-                    "id": str(deviation.id),
-                    "code": str(deviation.id),
-                    "label": deviation.description[:200],
-                    "scope": {
-                        "site_id": str(deviation_protocol.site_id),
-                        "domain": deviation_protocol.domain,
-                    },
-                    "record": deviation_payload(deviation),
-                }
-            )
+    try:
+        result = search_records(db, context, q, site_id, domain, limit, after)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     record_audit(
         db,
         "search.executed",
         "search",
         "all",
         context.user.id,
-        new_value={"query": q, "count": len(results)},
+        new_value={"query": q, "count": result["count"], "has_more": result["has_more"]},
         request_id=context.request_id,
         site_id=site_id,
         details={"domain": domain},
     )
     db.commit()
-    return {"query": q, "count": len(results), "results": results[:200]}
+    return result
 
 
 @router.get("/inspection/protocols/{protocol_id}")
@@ -244,6 +175,29 @@ def inspection_protocol(
     return snapshot
 
 
+def duration_sql(db: Session, start: Any, end: Any) -> Any:
+    if db.get_bind().dialect.name == "postgresql":
+        return func.extract("EPOCH", end - start)
+    return (func.julianday(end) - func.julianday(start)) * 86400.0
+
+
+def tracked_filters(
+    start_at: datetime | None,
+    end_at: datetime | None,
+    responsible_id: UUID | None,
+    created_column: Any,
+    responsible_column: Any,
+) -> list[Any]:
+    filters = []
+    if start_at is not None:
+        filters.append(created_column >= as_utc(start_at))
+    if end_at is not None:
+        filters.append(created_column <= as_utc(end_at))
+    if responsible_id is not None:
+        filters.append(responsible_column == responsible_id)
+    return filters
+
+
 def dashboard_data(
     db: Session,
     context: AuthContext,
@@ -251,6 +205,9 @@ def dashboard_data(
     domain: str | None,
     days: int,
     limit: int | None = 100,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    responsible_id: UUID | None = None,
 ) -> dict[str, Any]:
     now = utcnow()
     warning = now + timedelta(days=days)
@@ -258,15 +215,29 @@ def dashboard_data(
         Asset.deleted_at.is_(None),
         permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
         *requested_scope(site_id, domain, Asset.site_id, Asset.domain),
+        *tracked_filters(start_at, end_at, responsible_id, Asset.created_at, Asset.created_by),
     ]
     protocol_filters = [
         permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
         *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
+        *tracked_filters(
+            start_at, end_at, responsible_id, Protocol.created_at, Protocol.created_by
+        ),
     ]
-    deviation_filters = [
-        Deviation.status == DeviationStatus.OPEN,
+    deviation_base_filters = [
         permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
         *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
+        *tracked_filters(
+            start_at, end_at, responsible_id, Deviation.created_at, Deviation.created_by
+        ),
+    ]
+    deviation_filters = [*deviation_base_filters, Deviation.status == DeviationStatus.OPEN]
+    task_filters = [
+        permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+        *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
+        *tracked_filters(
+            start_at, end_at, responsible_id, WorkflowTask.created_at, WorkflowTask.assignee_id
+        ),
     ]
     requalification_filters = [
         *asset_filters,
@@ -321,6 +292,95 @@ def dashboard_data(
     requalification = db.scalars(requalification_statement).all()
     calibration = db.scalars(calibration_statement).all()
     deviations = db.scalars(deviation_statement).all()
+    task_rows = db.execute(
+        select(
+            WorkflowTask.stage,
+            func.count(),
+            func.sum(case((WorkflowTask.status == "pending", 1), else_=0)),
+            func.sum(
+                case(
+                    (
+                        and_(
+                            WorkflowTask.status == "pending",
+                            WorkflowTask.due_at.is_not(None),
+                            WorkflowTask.due_at <= now,
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            func.sum(case((WorkflowTask.status == "completed", 1), else_=0)),
+        )
+        .join(Protocol, WorkflowTask.protocol_id == Protocol.id)
+        .where(*task_filters)
+        .group_by(WorkflowTask.stage)
+    ).all()
+    task_duration = duration_sql(db, WorkflowTask.created_at, WorkflowTask.completed_at)
+    average_task_rows = db.execute(
+        select(WorkflowTask.stage, func.avg(task_duration))
+        .join(Protocol, WorkflowTask.protocol_id == Protocol.id)
+        .where(*task_filters, WorkflowTask.completed_at.is_not(None))
+        .group_by(WorkflowTask.stage)
+    ).all()
+    task_averages = {
+        stage: float(value) if value is not None else None for stage, value in average_task_rows
+    }
+    task_stages = [
+        {
+            "stage": stage,
+            "total": int(total or 0),
+            "pending": int(pending or 0),
+            "overdue": int(overdue or 0),
+            "completed": int(completed or 0),
+            "average_completion_seconds": task_averages.get(stage),
+        }
+        for stage, total, pending, overdue, completed in sorted(
+            task_rows, key=lambda row: (-int(row[3] or 0), -int(row[2] or 0), row[0])
+        )
+    ]
+    deviation_status_rows = db.execute(
+        select(Deviation.status, func.count())
+        .join(Protocol, Deviation.protocol_id == Protocol.id)
+        .where(*deviation_base_filters)
+        .group_by(Deviation.status)
+    ).all()
+    deviation_domain_rows = db.execute(
+        select(Protocol.domain, Deviation.status, func.count())
+        .join(Protocol, Deviation.protocol_id == Protocol.id)
+        .where(*deviation_base_filters)
+        .group_by(Protocol.domain, Deviation.status)
+    ).all()
+    deviation_status_counts = {
+        str(status): int(count) for status, count in deviation_status_rows
+    }
+    deviation_domains: dict[str, dict[str, int]] = {}
+    for domain_name, status, count in deviation_domain_rows:
+        deviation_domains.setdefault(domain_name, {})[str(status)] = int(count)
+    closure = func.coalesce(Deviation.approved_at, Deviation.updated_at)
+    average_closure = db.scalar(
+        select(func.avg(duration_sql(db, Deviation.created_at, closure)))
+        .select_from(Deviation)
+        .join(Protocol, Deviation.protocol_id == Protocol.id)
+        .where(
+            *deviation_base_filters,
+            Deviation.status.in_([DeviationStatus.APPROVED, DeviationStatus.REJECTED]),
+        )
+    )
+    overdue_open_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Deviation)
+            .join(Protocol, Deviation.protocol_id == Protocol.id)
+            .where(
+                *deviation_base_filters,
+                Deviation.status == DeviationStatus.OPEN,
+                Deviation.due_at.is_not(None),
+                Deviation.due_at <= now,
+            )
+        )
+        or 0
+    )
     return {
         "generated_at": now.isoformat(),
         "counts": {
@@ -329,11 +389,28 @@ def dashboard_data(
             "open_deviations": deviation_count,
             "requalification_due": requalification_count,
             "calibration_due": calibration_count,
+            "pending_tasks": sum(int(row[2] or 0) for row in task_rows),
+            "overdue_tasks": sum(int(row[3] or 0) for row in task_rows),
+            "closed_deviations": sum(
+                count
+                for status, count in deviation_status_counts.items()
+                if status in {DeviationStatus.APPROVED, DeviationStatus.REJECTED}
+            ),
+            "overdue_deviations": overdue_open_count,
             "by_status": {str(status): int(count) for status, count in status_rows},
         },
         "requalification": [asset_payload(asset) for asset in requalification],
         "calibration": [asset_payload(asset) for asset in calibration],
         "open_deviations": [deviation_payload(item) for item in deviations],
+        "task_stages": task_stages,
+        "deviation_metrics": {
+            "by_status": deviation_status_counts,
+            "by_domain": deviation_domains,
+            "average_closure_seconds": (
+                float(average_closure) if average_closure is not None else None
+            ),
+            "overdue_open": overdue_open_count,
+        },
     }
 
 
@@ -343,13 +420,32 @@ def dashboard(
     domain: str | None = Query(default=None, max_length=80),
     days: int = Query(default=30, ge=0, le=365),
     limit: int = Query(default=100, ge=1, le=500),
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    responsible_id: UUID | None = None,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize_any(context, "search.read")
     if site_id is not None:
         authorize(context, "search.read", site_id, domain)
-    result = dashboard_data(db, context, site_id, domain, days, limit)
+    if (start_at is not None and start_at.tzinfo is None) or (
+        end_at is not None and end_at.tzinfo is None
+    ):
+        raise HTTPException(status_code=422, detail="Dashboard periods require a timezone")
+    if start_at is not None and end_at is not None and as_utc(start_at) > as_utc(end_at):
+        raise HTTPException(status_code=422, detail="Invalid dashboard period")
+    result = dashboard_data(
+        db,
+        context,
+        site_id,
+        domain,
+        days,
+        limit,
+        start_at=start_at,
+        end_at=end_at,
+        responsible_id=responsible_id,
+    )
     record_audit(
         db,
         "dashboard.consulted",
@@ -358,6 +454,12 @@ def dashboard(
         context.user.id,
         request_id=context.request_id,
         site_id=site_id,
+        details={
+            "domain": domain,
+            "start_at": start_at.isoformat() if start_at else None,
+            "end_at": end_at.isoformat() if end_at else None,
+            "responsible_id": str(responsible_id) if responsible_id else None,
+        },
     )
     db.commit()
     return result
@@ -387,64 +489,46 @@ def requalification(
 def evaluate_requalification(
     site_id: UUID | None = None,
     domain: str | None = Query(default=None, max_length=80),
-    days: int = Query(default=30, ge=0, le=365),
+    days: int | None = Query(default=None, ge=0, le=3650),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize_any(context, "notification.create")
     if site_id is not None:
         authorize(context, "notification.create", site_id, domain)
-    result = dashboard_data(db, context, site_id, domain, days, limit=None)
-    due_ids = {
-        UUID(payload["id"])
-        for kind in ("requalification", "calibration")
-        for payload in result[kind]
-    }
-    ordered_ids = sorted(due_ids, key=str)
-    assets: list[Asset] = []
-    for offset in range(0, len(ordered_ids), 500):
-        assets.extend(
-            db.scalars(
-                select(Asset).where(
-                    Asset.id.in_(ordered_ids[offset : offset + 500]),
-                    Asset.deleted_at.is_(None),
-                )
-            ).all()
-        )
-    by_id = {str(asset.id): asset for asset in assets}
-    entries: list[tuple[Asset, str, object]] = []
-    for kind in ("requalification", "calibration"):
-        for payload in result[kind]:
-            asset = by_id.get(payload["id"])
-            if asset is None:
+    now = utcnow()
+    counts = {"requalification": 0, "calibration": 0}
+    stages: dict[str, int] = {}
+
+    def entries() -> Iterator[tuple[Asset, str, object, int]]:
+        for asset, kind, due in iter_due_assets(db, context, site_id, domain, days):
+            threshold = current_alert_threshold(asset.alert_thresholds, due, now, days)
+            if threshold is None:
                 continue
-            due = (
-                asset.qualification_due_at
-                if kind == "requalification"
-                else asset.calibration_valid_until
-            )
-            entries.append((asset, kind, due))
-    created = len(notify_requalification_batch(db, entries))
+            counts[kind] += 1
+            stage = "OVERDUE" if threshold == 0 else f"J{threshold}"
+            key = f"{kind}:{stage}"
+            stages[key] = stages.get(key, 0) + 1
+            yield asset, kind, due, threshold
+
+    created = len(notify_requalification_batch(db, entries()))
+    result = {
+        **counts,
+        "notifications_created": created,
+        "stages": dict(sorted(stages.items())),
+    }
     record_audit(
         db,
         "requalification.evaluated",
         "asset",
         "all",
         context.user.id,
-        new_value={
-            "requalification": len(result["requalification"]),
-            "calibration": len(result["calibration"]),
-            "notifications_created": created,
-        },
+        new_value=result,
         request_id=context.request_id,
         site_id=site_id,
     )
     db.commit()
-    return {
-        "requalification": len(result["requalification"]),
-        "calibration": len(result["calibration"]),
-        "notifications_created": created,
-    }
+    return result
 
 
 @router.get("/notifications")

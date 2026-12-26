@@ -21,6 +21,7 @@ def definition(env: Environment) -> dict[str, Any]:
                 "assignees": [str(env.users["approver"].id)],
                 "required": True,
                 "signature_required": True,
+                "due_days": 0,
             },
             {
                 "key": "review_sequential_1",

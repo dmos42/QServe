@@ -1,6 +1,6 @@
 import { ed25519 } from '@noble/curves/ed25519';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { OfflineGrant, Protocol, PublicKey, SignedPackage, SyncEvent, SyncReceipt, User } from '../src/types';
+import type { OfflineGrant, Protocol, ProtocolStep, PublicKey, SignedPackage, SyncEvent, SyncReceipt, User } from '../src/types';
 import { canonicalize, ZERO_HASH } from '../src/lib/canonical';
 import { bytesToBase64, deriveVaultKey, publicKeyId } from '../src/lib/crypto';
 import { QServeDatabase } from '../src/lib/db';
@@ -186,6 +186,34 @@ describe('offline protocol workflow', () => {
     await expect(downloadProtocol(session, db, protocol.id)).resolves.toMatchObject({ payload: { key_id: oldPublic.key_id } });
     session.publicKeys = [publicKey];
     await expect(downloadProtocol(session, db, protocol.id)).rejects.toThrow('Unknown signing key');
+  });
+
+  it('enforces sequential prerequisites in the offline client', async () => {
+    const secondStep: ProtocolStep = {
+      key: 'visual',
+      type: 'list',
+      labels: { fr: 'Contrôle visuel', en: 'Visual check' },
+      options: [{ value: 'OK', labels: { fr: 'Conforme', en: 'Conformant' } }],
+    };
+    const sequential: SignedPackage = {
+      ...signedPackage,
+      payload: {
+        ...signedPackage.payload,
+        protocol: {
+          ...protocol,
+          content: { steps: [step, secondStep], execution_order: 'sequential' },
+        },
+        template: {
+          ...signedPackage.payload.template,
+          content: { steps: [step, secondStep], execution_order: 'sequential' },
+        },
+      },
+      signature: '',
+    };
+    sequential.signature = sign(sequential.payload);
+    await expect(saveResult(session, db, sequential, secondStep, 'OK')).rejects.toThrow('Previous step temperature is incomplete');
+    await saveResult(session, db, sequential, step, 5);
+    await expect(saveResult(session, db, sequential, secondStep, 'OK')).resolves.toMatchObject({ result: { stepKey: 'visual' } });
   });
 
   it('rejects every new local mutation after grant expiration', async () => {

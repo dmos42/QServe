@@ -1,6 +1,6 @@
 # Runbook d'exploitation privé QServe
 
-- Version : 0.5
+- Version : 0.6
 - Date : 26 décembre 2026
 - Statut : à qualifier et approuver par la DSI/AQ avant production
 
@@ -30,7 +30,7 @@ docker compose --env-file .env --profile setup up --build bootstrap
 docker compose --env-file .env up -d --build api frontend proxy
 ```
 
-Le bootstrap est idempotent et utilise `QSERVE_BOOTSTRAP_ADMIN_USERNAME`. Il ne crée plus le schéma : la migration Alembic `0001` à `0009_concurrency_hardening` doit avoir réussi. `auto_create_tables` vaut `false` par défaut et Compose le force à `false` ; ne pas contourner les migrations. La migration `0009` refuse les tâches dupliquées et impose leur remédiation contrôlée avant de poser la contrainte d'unicité. Changer ensuite le mot de passe initial selon la procédure DSI et révoquer les accès de bootstrap inutiles. Le secret bootstrap ne doit pas rester actif sur les workers.
+Le bootstrap est idempotent et utilise `QSERVE_BOOTSTRAP_ADMIN_USERNAME`. Il ne crée plus le schéma : les migrations Alembic `0001` à `0012_alert_thresholds` doivent avoir réussi. `auto_create_tables` vaut `false` par défaut et Compose le force à `false` ; ne pas contourner les migrations. La migration `0009` refuse les tâches dupliquées et impose leur remédiation contrôlée avant de poser la contrainte d'unicité. Les migrations `0011_asset_policy` et `0012_alert_thresholds` ajoutent respectivement périodicité/risque puis les seuils JSON 90/30/7. Les identifiants Alembic doivent rester ≤32 caractères, limite de `alembic_version.version_num`. Changer ensuite le mot de passe initial selon la procédure DSI et révoquer les accès de bootstrap inutiles. Le secret bootstrap ne doit pas rester actif sur les workers.
 
 Contrôle loopback avec le certificat interne :
 
@@ -123,7 +123,9 @@ Surveiller health live/ready, connexions PostgreSQL, locks, espace volumes, éch
 - Les pages par offset ne constituent pas un snapshot : en cas d'écritures concurrentes, actualiser la liste ou utiliser l'export contrôlé pour une extraction figée. Surveiller les temps de réponse des offsets profonds et la volumétrie réelle.
 - Le grant et le package hors ligne ont une durée configurable, 168 heures par défaut. À expiration ou révocation, le serveur refuse la synchronisation et le client refuse les nouvelles mutations locales. Ne pas réduire cette durée sans analyser l'usage terrain et les fuseaux.
 - Les receipts idempotents sont limités au couple utilisateur/appareil ayant créé le batch. Une autre identité recevant la même clé et le même payload obtient 403, sans receipt ni identifiant de ressource.
-- La recherche globale est plafonnée à 100 résultats par type d'entité et 200 résultats retournés ; elle n'est pas entièrement paginée. Le listing des imports accessibles peut devoir parcourir plusieurs pages de 200 batchs. Surveiller ces parcours et ne pas les présenter comme une pagination infinie.
+- `GET /api/search` pagine huit familles par curseur `after` avec `limit` de 1 à 200, `has_more` et `next_after`. Les scopes site/domaine sont appliqués dans SQL avant la limite ; `%` et `_` sont littéraux. Les métadonnées des données brutes sont recherchables, pas le contenu interne des fichiers de loggers. Le listing des imports accessibles peut devoir parcourir plusieurs pages de 200 batchs.
+- Les exports assets/protocoles/échéances et l'évaluation des alertes parcourent des pages keyset de 500. Les seuils sont configurables par actif dans Operations (90/30/7 par défaut, 1 à 8 valeurs de 1 à 3650 jours) ; le stade en retard est implicite et chaque stade possède sa propre déduplication. `POST /api/requalification/evaluate` reste manuel/API : configurer un planificateur interne approuvé et surveiller ses exécutions, sans copier un backup à chaud.
+- Les pages keyset ne constituent pas davantage un snapshot transactionnel si des écritures concurrentes modifient les clés ou les scopes pendant le parcours. Pour une preuve figée, utiliser une extraction contrôlée dans une fenêtre approuvée.
 - Les données brutes sont affichées par pages de 100, avec un maximum de 100 000 enregistrements et un upload de 25 Mio. Chaque page revérifie le SHA-256 et rescanne le fichier depuis le début : c'est volontairement conservateur pour l'intégrité, mais potentiellement coûteux. Toute optimisation par index/curseur doit conserver les mêmes preuves de hash, de scope et de pagination.
 - Les exports CSV/XLSX neutralisent les formules, y compris espaces initiaux, tabulation/CR/LF, NUL et variantes full-width, avec un préfixe apostrophe sur la valeur originale. Suivre les familles de risques [OWASP CSV Injection](https://owasp.org/www-community/attacks/CSV_Injection) : aucune sanitisation n'est universelle. Qualifier l'ouverture et le réenregistrement dans les tableurs cibles en vérifiant que le préfixe ne supprime pas les données métier.
 - Sur un appareil partagé, imposer la déconnexion entre opérateurs. Elle efface le coffre et les données locales de l'utilisateur sortant ainsi que son espace React, tout en préservant les coffres des autres utilisateurs. Cela ne remplace ni le chiffrement MDM ni l'effacement à distance en cas de perte.

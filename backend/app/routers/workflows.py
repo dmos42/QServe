@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -22,8 +23,9 @@ from app.routers.common import can, get_protocol
 from app.schemas import TaskComplete, TaskDelegate, WorkflowCreate, WorkflowStatusChange
 from app.security import user_can_authenticate
 from app.services.concurrency import lock_workflow_task
+from app.services.notifications import create_notification_entry
 from app.services.rate_limit import authenticated_rate_limit
-from app.services.scopes import permission_scope
+from app.services.scopes import permission_scope, requested_scope
 from app.services.signatures import create_signature, signature_payload
 from app.services.workflow_tasks import (
     assert_task_actionable,
@@ -274,6 +276,74 @@ def list_tasks(
         {**task_payload(task), "protocol_code": protocol_code}
         for task, protocol_code in rows
     ]
+
+
+@router.post("/tasks/reminders/evaluate")
+def evaluate_task_reminders(
+    site_id: UUID | None = None,
+    domain: str | None = Query(default=None, max_length=80),
+    days: int = Query(default=0, ge=0, le=365),
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    authorize_any(context, "notification.create")
+    if site_id is not None:
+        authorize(context, "notification.create", site_id, domain)
+    now = utcnow()
+    filters = [
+        WorkflowTask.status == "pending",
+        WorkflowTask.due_at.is_not(None),
+        WorkflowTask.due_at <= now + timedelta(days=days),
+        permission_scope(context, "notification.create", Protocol.site_id, Protocol.domain),
+        *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
+    ]
+    created = 0
+    candidates = 0
+    offset = 0
+    while True:
+        rows = db.execute(
+            select(WorkflowTask, Protocol)
+            .join(Protocol, WorkflowTask.protocol_id == Protocol.id)
+            .where(*filters)
+            .order_by(WorkflowTask.due_at, WorkflowTask.id)
+            .offset(offset)
+            .limit(500)
+        ).all()
+        candidates += len(rows)
+        for task, protocol in rows:
+            assignee = task.assignee
+            if not user_can_authenticate(assignee) or not user_has_permission(
+                assignee, "task.complete", protocol.site_id, protocol.domain
+            ):
+                continue
+            due = task.due_at.isoformat() if task.due_at else "—"
+            _, inserted = create_notification_entry(
+                db,
+                assignee,
+                "workflow.task.reminder",
+                {"fr": "Rappel de tâche de workflow", "en": "Workflow task reminder"},
+                {
+                    "fr": f"{protocol.code} — {task.step_key} — échéance {due}.",
+                    "en": f"{protocol.code} — {task.step_key} — due {due}.",
+                },
+                f"workflow-task:{task.id}:reminder:{now.date().isoformat()}",
+            )
+            created += int(inserted)
+        if len(rows) < 500:
+            break
+        offset += 500
+    record_audit(
+        db,
+        "workflow_task.reminders_evaluated",
+        "workflow_task",
+        "all",
+        context.user.id,
+        new_value={"candidates": candidates, "notifications_created": created},
+        request_id=context.request_id,
+        site_id=site_id,
+    )
+    db.commit()
+    return {"candidates": candidates, "notifications_created": created}
 
 
 @router.post("/tasks/{task_id}/complete")

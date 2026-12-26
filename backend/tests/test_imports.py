@@ -16,9 +16,31 @@ from tests.conftest import Environment, create_running_protocol
 def workbook_bytes() -> bytes:
     workbook = Workbook()
     sheet = workbook.active
-    sheet.append(["site_code", "code", "name", "domain", "asset_type", "attributes"])
     sheet.append(
-        ["PARIS", "EQ-100", "Imported equipment", "equipment", "equipment", '{"critical": true}']
+        [
+            "site_code",
+            "code",
+            "name",
+            "domain",
+            "asset_type",
+            "requalification_months",
+            "risk_class",
+            "alert_thresholds",
+            "attributes",
+        ]
+    )
+    sheet.append(
+        [
+            "PARIS",
+            "EQ-100",
+            "Imported equipment",
+            "equipment",
+            "equipment",
+            6,
+            "critical",
+            "90,30,7",
+            '{"critical": true}',
+        ]
     )
     output = io.BytesIO()
     workbook.save(output)
@@ -56,6 +78,9 @@ def test_excel_dry_run_then_atomic_import(env: Environment) -> None:
     asset = env.db.scalar(select(Asset).where(Asset.code == "EQ-100"))
     assert asset is not None
     assert asset.attributes == {"critical": True}
+    assert asset.requalification_months == 6
+    assert asset.risk_class == "critical"
+    assert asset.alert_thresholds == [90, 30, 7]
     assert imported.json()["sha256"] == hashlib.sha256(data).hexdigest()
     source = env.client.get(
         f"/api/imports/{imported.json()['id']}/source", headers=env.headers("author")

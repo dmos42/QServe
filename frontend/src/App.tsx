@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import type { Asset, AuditEvent, JsonValue, LocalResult, Protocol, ProtocolStep, Report, SignedPackage, Site, SyncEvent, SyncReceipt, Template, WorkflowDefinition } from './types';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent } from 'react';
+import type { Asset, AuditEvent, ConclusionProposal, JsonValue, LocalResult, Protocol, ProtocolStep, Report, SignedPackage, Site, SyncEvent, SyncReceipt, Template, WorkflowDefinition } from './types';
 import { OfflineError, apiRequest, downloadRequest, protocolsRequest } from './lib/api';
 import { evaluateAcceptance } from './lib/acceptance';
 import { QServeDatabase, type OutboxRecord } from './lib/db';
@@ -20,7 +20,7 @@ type LoginMode = 'online' | 'offline';
 type Outstanding = OutboxRecord & { event: SyncEvent };
 
 interface SearchResult {
-  type: 'asset' | 'protocol' | 'deviation';
+  type: 'asset' | 'protocol' | 'result' | 'deviation' | 'template' | 'report' | 'attachment' | 'raw_data';
   id: string;
   code: string;
   label: string;
@@ -31,7 +31,20 @@ interface SearchResult {
 
 interface SearchResponse {
   results: SearchResult[];
+  has_more?: boolean;
+  next_after?: string | null;
 }
+
+const SEARCH_TYPE_LABELS: Record<SearchResult['type'], [string, string]> = {
+  asset: ['Équipement', 'Asset'],
+  protocol: ['Protocole', 'Protocol'],
+  result: ['Résultat', 'Result'],
+  deviation: ['Écart', 'Deviation'],
+  template: ['Modèle', 'Template'],
+  report: ['Rapport', 'Report'],
+  attachment: ['Pièce jointe', 'Attachment'],
+  raw_data: ['Donnée brute', 'Raw data'],
+};
 
 const DEFAULT_TRANSITIONS: Record<string, string[]> = {
   draft: ['in_review', 'rejected'],
@@ -45,6 +58,25 @@ const DEFAULT_TRANSITIONS: Record<string, string[]> = {
   rejected: ['draft'],
   closed: [],
 };
+
+const STATUS_PERMISSIONS: Record<string, string> = {
+  in_review: 'protocol.review.submit',
+  approved: 'quality.protocol.approve',
+  in_progress: 'protocol.execute',
+  suspended: 'protocol.execute',
+  results_review: 'protocol.results.submit',
+  report_draft: 'protocol.results.review',
+  report_review: 'report.submit',
+  closed: 'quality.report.approve',
+  rejected: 'protocol.reject',
+  draft: 'protocol.review.return',
+};
+
+function keepMobileFocusVisible(event: ReactFocusEvent<HTMLElement>): void {
+  if (window.matchMedia('(max-width: 700px)').matches) {
+    event.target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });
+  }
+}
 
 function deviceIdentifier(): string {
   const key = 'qserve.device.id';
@@ -87,13 +119,15 @@ export default function App() {
   const [correctionReasons, setCorrectionReasons] = useState<Record<string, string>>({});
   const [files, setFiles] = useState<Record<string, File | null>>({});
   const [statusReason, setStatusReason] = useState('');
-  const [deviation, setDeviation] = useState({ stepKey: '', description: '', justification: '', impact: '', externalReference: '' });
+  const [deviation, setDeviation] = useState({ stepKey: '', description: '', justification: '', impact: '', externalReference: '', dueAt: '' });
   const [conflictVersions, setConflictVersions] = useState<Record<string, string>>({});
   const [conflictReasons, setConflictReasons] = useState<Record<string, string>>({});
   const [search, setSearch] = useState('');
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searchBusy, setSearchBusy] = useState(false);
+  const [searchHasMore, setSearchHasMore] = useState(false);
   const searchSequence = useRef(0);
+  const searchCursor = useRef<string | null>(null);
   const scannerOpener = useRef<HTMLElement | null>(null);
   const [scanOpen, setScanOpen] = useState(false);
   const [scanStep, setScanStep] = useState<string | null>(null);
@@ -108,8 +142,9 @@ export default function App() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [assetOffset, setAssetOffset] = useState(0);
   const [assetHasMore, setAssetHasMore] = useState(false);
-  const [newProtocol, setNewProtocol] = useState({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '12' });
+  const [newProtocol, setNewProtocol] = useState({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '' });
   const [reportConclusion, setReportConclusion] = useState('');
+  const [reportProposal, setReportProposal] = useState<ConclusionProposal | null>(null);
   const [reports, setReports] = useState<Report[]>([]);
   const [reportId, setReportId] = useState('');
   const [signaturePassword, setSignaturePassword] = useState('');
@@ -133,22 +168,30 @@ export default function App() {
     if (!authenticated || !online || query.length < 2) {
       setSearchResults([]);
       setSearchBusy(false);
+      setSearchHasMore(false);
+      searchCursor.current = null;
       return;
     }
     setSearchBusy(true);
+    setSearchHasMore(false);
+    searchCursor.current = null;
     const timer = window.setTimeout(() => {
       void session.authorized((token) => apiRequest<SearchResponse>(
         session.baseUrl,
-        `/api/search?q=${encodeURIComponent(query)}`,
+        `/api/search?q=${encodeURIComponent(query)}&limit=100`,
         token,
       )).then((result) => {
         if (sequence !== searchSequence.current) return;
         setSearchResults(result.results);
+        setSearchHasMore(result.has_more ?? false);
+        searchCursor.current = result.next_after ?? null;
         setSearchBusy(false);
       }).catch((reason: unknown) => {
         if (sequence !== searchSequence.current) return;
         setSearchResults([]);
         setSearchBusy(false);
+        setSearchHasMore(false);
+        searchCursor.current = null;
         if (reason instanceof OfflineError) {
           session.online = false;
           setOnline(false);
@@ -159,6 +202,66 @@ export default function App() {
     }, 300);
     return () => window.clearTimeout(timer);
   }, [authenticated, online, search, session]);
+
+  async function loadMoreSearch(): Promise<void> {
+    const query = search.trim();
+    const after = searchCursor.current;
+    if (!after || searchBusy) return;
+    const sequence = ++searchSequence.current;
+    setSearchBusy(true);
+    setError('');
+    try {
+      const result = await session.authorized((token) => apiRequest<SearchResponse>(
+        session.baseUrl,
+        `/api/search?q=${encodeURIComponent(query)}&limit=100&after=${encodeURIComponent(after)}`,
+        token,
+      ));
+      if (sequence !== searchSequence.current) return;
+      setSearchResults((current) => {
+        const keys = new Set(current.map((item) => `${item.type}:${item.id}`));
+        const additions = result.results.filter((item) => {
+          const key = `${item.type}:${item.id}`;
+          if (keys.has(key)) return false;
+          keys.add(key);
+          return true;
+        });
+        return [...current, ...additions];
+      });
+      setSearchHasMore(result.has_more ?? false);
+      searchCursor.current = result.next_after ?? null;
+    } catch (reason) {
+      if (sequence !== searchSequence.current) return;
+      if (reason instanceof OfflineError) {
+        session.online = false;
+        setOnline(false);
+      } else {
+        setError(errorMessage(reason));
+      }
+    } finally {
+      if (sequence === searchSequence.current) setSearchBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    setReportProposal(null);
+    if (!selected || !online || executionStatus !== 'report_draft') {
+      return () => { active = false; };
+    }
+    const protocolId = selected.payload.protocol.id;
+    void session.authorized((token) => apiRequest<ConclusionProposal>(
+      session.baseUrl,
+      `/api/reports/protocols/${protocolId}/conclusion?language=${language}`,
+      token,
+    )).then((proposal) => {
+      if (!active) return;
+      setReportProposal(proposal);
+      setReportConclusion((current) => current.trim() ? current : proposal.label);
+    }).catch((reason: unknown) => {
+      if (active) setError(errorMessage(reason));
+    });
+    return () => { active = false; };
+  }, [executionStatus, language, online, selected?.payload.protocol.id, session]);
 
   async function perform(action: () => Promise<void>): Promise<void> {
     setBusy(true);
@@ -267,12 +370,14 @@ export default function App() {
       setCorrectionReasons({});
       setFiles({});
       setStatusReason('');
-      setDeviation({ stepKey: '', description: '', justification: '', impact: '', externalReference: '' });
+      setDeviation({ stepKey: '', description: '', justification: '', impact: '', externalReference: '', dueAt: '' });
       setConflictVersions({});
       setConflictReasons({});
       setSearch('');
       setSearchResults([]);
       setSearchBusy(false);
+      setSearchHasMore(false);
+      searchCursor.current = null;
       searchSequence.current += 1;
       setScanOpen(false);
       setScanStep(null);
@@ -287,7 +392,7 @@ export default function App() {
       setAssets([]);
       setAssetOffset(0);
       setAssetHasMore(false);
-      setNewProtocol({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '12' });
+      setNewProtocol({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '' });
       setReportConclusion('');
       setReports([]);
       setReportId('');
@@ -319,12 +424,17 @@ export default function App() {
     for (const step of signed.payload.protocol.content.steps) {
       const latest = storedResults.filter((item) => item.stepKey === step.key && !item.cancelled).sort((a, b) => b.version - a.version)[0];
       if (latest) initialValues[step.key] = latest.value;
+      else if (signed.payload.protocol.prefill_values && Object.prototype.hasOwnProperty.call(signed.payload.protocol.prefill_values, step.key)) {
+        initialValues[step.key] = signed.payload.protocol.prefill_values[step.key];
+      }
     }
     setSelected(signed);
     setResults(storedResults);
     setValues(initialValues);
     setExecutionStatus(await db.getLocalStatus(user.id, session.deviceId, protocolId, signed.payload.protocol.status));
     setReportId('');
+    setReportConclusion('');
+    setReportProposal(null);
     setReports([]);
     if (online) {
       const reportList = await session.authorized((token) => apiRequest<Report[]>(session.baseUrl, `/api/reports/protocols/${protocolId}`, token));
@@ -351,13 +461,13 @@ export default function App() {
     if (!selected) return;
     await perform(async () => {
       let value = values[step.key] ?? null;
-      if (step.type === 'table' || step.type === 'list') {
-        if (typeof value === 'string') value = JSON.parse(value) as JsonValue;
+      if (step.type === 'table' && typeof value === 'string') {
+        value = JSON.parse(value) as JsonValue;
       }
       const file = files[step.key] ?? null;
       if (step.type === 'photo' || step.type === 'attachment') {
         if (!file) throw new Error(t('required'));
-        value = { name: file.name, media_type: file.type, size: file.size };
+        value = { name: file.name, media_type: file.type || 'application/octet-stream', size: file.size };
       }
       const saved = await saveResult(session, db, selected, step, value, correctionReasons[step.key] || undefined);
       if (file && (step.type === 'photo' || step.type === 'attachment')) await saveAttachment(session, db, selected.payload.protocol.id, saved.result.eventId, file);
@@ -388,8 +498,9 @@ export default function App() {
         justification: deviation.justification,
         impact: deviation.impact ? { note: deviation.impact } : {},
         externalReference: deviation.externalReference || undefined,
+        dueAt: deviation.dueAt ? new Date(deviation.dueAt).toISOString() : undefined,
       });
-      setDeviation({ stepKey: '', description: '', justification: '', impact: '', externalReference: '' });
+      setDeviation({ stepKey: '', description: '', justification: '', impact: '', externalReference: '', dueAt: '' });
       setMessage(t('saved'));
       await loadLocal();
     });
@@ -429,6 +540,12 @@ export default function App() {
         password: signaturePassword || undefined,
         mfa_code: mfaCode || undefined,
       }));
+      await db.setLocalStatus(
+        session.requireUser().id,
+        session.deviceId,
+        selected.payload.protocol.id,
+        target,
+      );
       setExecutionStatus(target);
       setSignaturePassword('');
       setMfaCode('');
@@ -547,7 +664,7 @@ export default function App() {
         requalification_months: Number(newProtocol.months) || null,
       }));
       setShowCreate(false);
-      setNewProtocol({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '12' });
+      setNewProtocol({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '' });
       await refresh();
     });
   }
@@ -582,14 +699,20 @@ export default function App() {
   const globalSearch = online && search.trim().length >= 2;
   const selectedReport = reports.find((item) => item.id === reportId);
   const reportDownloadReady = selectedReport?.status === 'approved';
+  const user = session.user;
   const configuredTransitions = selected?.payload.protocol.workflow_snapshot?.transitions;
   const configuredTargets = configuredTransitions && typeof configuredTransitions === 'object' && !Array.isArray(configuredTransitions) ? configuredTransitions[executionStatus] : null;
-  const onlineTargets = Array.isArray(configuredTargets)
+  const configuredPermissions = selected?.payload.protocol.workflow_snapshot?.permissions;
+  const targets = Array.isArray(configuredTargets)
     ? configuredTargets.filter((target): target is string => typeof target === 'string')
     : DEFAULT_TRANSITIONS[executionStatus] ?? [];
+  const onlineTargets = targets.filter((target) => {
+    const configured = configuredPermissions && typeof configuredPermissions === 'object' && !Array.isArray(configuredPermissions) ? configuredPermissions[target] : null;
+    const permission = typeof configured === 'string' ? configured : STATUS_PERMISSIONS[target] ?? target;
+    return Boolean(user && hasPermission(user, permission));
+  });
   const pendingCount = outbox.filter((item) => item.status === 'pending' || item.status === 'conflict').length + attachmentCount;
   const conflicts = outbox.filter((item) => item.status === 'conflict');
-  const user = session.user;
 
   if (!ready) return <main className="centered"><h1>QServe</h1><p>Loading…</p></main>;
 
@@ -626,17 +749,17 @@ export default function App() {
       <button className={tab === 'sync' ? 'active' : ''} disabled={busy} onClick={() => setTab('sync')}>{t('sync')} <span className="count">{pendingCount}</span></button>
       <button className={tab === 'admin' ? 'active' : ''} disabled={busy} onClick={() => setTab('admin')}>{t('administration')}</button>
     </nav>
-    <main className="content" inert={busy || scanOpen} aria-busy={busy}>
+    <main className="content" inert={busy || scanOpen} aria-busy={busy} onFocusCapture={keepMobileFocusVisible}>
       {error && <p className="error banner" role="alert">{error}</p>}
       {message && <p className="success banner" role="status">{message}</p>}
       {busy && <p className="muted" role="status">…</p>}
       {tab === 'protocols' && <section>
-        <div className="section-heading"><div><h1>{t('dashboard')}</h1><p className="muted">{t('localData')}</p></div><div className="button-row"><button className="secondary" onClick={() => void perform(refresh)}>{t('refresh')}</button><button className="secondary" onClick={() => openScanner(null)}>{t('scan')}</button><button onClick={() => void openCreate()} disabled={!online}>{t('created')}</button></div></div>
+        <div className="section-heading"><div><h1>{t('dashboard')}</h1><p className="muted">{t('localData')}</p></div><div className="button-row"><button className="secondary" onClick={() => void perform(refresh)}>{t('refresh')}</button><button className="secondary" onClick={() => openScanner(null)}>{t('scan')}</button>{hasPermission(user, 'protocol.create') && <button onClick={() => void openCreate()} disabled={!online}>{t('created')}</button>}</div></div>
         <label className="search">{t('search')}<input aria-label={t('search')} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('search')} /></label>
         {globalSearch && <section className="panel search-results" aria-live="polite" aria-busy={searchBusy}><h2>{t('searchResults')}</h2>{searchBusy && <p className="muted" role="status">{t('searching')}</p>}{!searchBusy && searchResults.length === 0 && <p className="muted">{t('noSearchResults')}</p>}{searchResults.map((result) => {
           const protocolId = result.type === 'protocol' ? result.id : result.record.protocol_id;
-          return <article className="conflict" key={`${result.type}:${result.id}`}><div className="card-title"><strong>{result.code}</strong><span className="badge">{result.type === 'asset' ? t('asset') : result.type === 'protocol' ? t('protocols') : t('deviation')}</span></div><p>{result.label}</p>{protocolId && <div className="button-row"><button onClick={() => void download(protocolId, true)}>{t('open')}</button></div>}</article>;
-        })}</section>}
+          return <article className="conflict" key={`${result.type}:${result.id}`}><div className="card-title"><strong>{result.code}</strong><span className="badge">{SEARCH_TYPE_LABELS[result.type][language === 'fr' ? 0 : 1]}</span></div><p>{result.label}</p>{protocolId && hasPermission(user, 'protocol.execute') && <div className="button-row"><button onClick={() => void download(protocolId, true)}>{t('open')}</button></div>}</article>;
+        })}{searchHasMore && <button className="secondary" disabled={searchBusy} onClick={() => void loadMoreSearch()}>{t('loadMore')}</button>}</section>}
         {showCreate && <form className="panel form-grid" onSubmit={(event) => { event.preventDefault(); void createProtocol(); }}>
           <h2>{t('created')}</h2>
           <label>{t('allSites')}<select value={newProtocol.siteId} onChange={(event) => void selectSite(event.target.value)} required><option value="">—</option>{sites.map((site) => <option key={site.id} value={site.id}>{site.code} — {site.name}</option>)}</select></label>
@@ -647,7 +770,7 @@ export default function App() {
           <label>{t('asset')}<select value={newProtocol.assetId} onChange={(event) => setNewProtocol((current) => ({ ...current, assetId: event.target.value }))} required><option value="">—</option>{assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.code} — {asset.name}</option>)}</select></label>
           {assetHasMore && <button type="button" className="secondary" onClick={() => void loadMoreAssets()}>{t('loadMore')}</button>}
           <label>{t('code')}<input value={newProtocol.code} onChange={(event) => setNewProtocol((current) => ({ ...current, code: event.target.value }))} /></label>
-          <label>Requalification (months)<input type="number" min="1" max="120" value={newProtocol.months} onChange={(event) => setNewProtocol((current) => ({ ...current, months: event.target.value }))} /></label>
+          <label>{language === 'fr' ? 'Requalification (mois, vide = hérité de l’actif)' : 'Requalification (months, empty = inherit from asset)'}<input type="number" min="1" max="120" value={newProtocol.months} onChange={(event) => setNewProtocol((current) => ({ ...current, months: event.target.value }))} /></label>
           <div className="button-row"><button type="submit">{t('create')}</button><button type="button" className="secondary" onClick={() => setShowCreate(false)}>{t('close')}</button></div>
         </form>}
         {!globalSearch && <div className="card-grid">
@@ -669,19 +792,19 @@ export default function App() {
           const value = values[step.key] ?? null;
           const acceptance = value === null || value === '' ? 'not_applicable' : evaluateAcceptance(step.acceptance, value);
           return <article className="step-card" key={step.key}><div className="card-title"><h3>{index + 1}. {step.labels[language]}</h3><span className={`badge ${acceptance === 'conformant' ? 'ok' : acceptance === 'non_conformant' ? 'danger' : ''}`}>{acceptance}</span></div><p className="muted">{step.key}{step.requires_second_operator ? ' · second operator' : ''}</p>
-            {step.type === 'boolean' ? <label className="check"><input type="checkbox" checked={value === true} onChange={(event) => setValues((current) => ({ ...current, [step.key]: event.target.checked }))} />{step.labels[language]}</label> : step.type === 'photo' || step.type === 'attachment' ? <label>{t('attachFile')}<input type="file" accept={step.type === 'photo' ? 'image/*' : '.csv,.xml,.json,.pdf,.png,.jpg,.jpeg,.txt'} capture={step.type === 'photo' ? 'environment' : undefined} onChange={(event) => setFiles((current) => ({ ...current, [step.key]: event.target.files?.[0] ?? null }))} />{files[step.key] && <span>{files[step.key]?.name}</span>}</label> : step.type === 'table' || step.type === 'list' ? <label>{step.labels[language]}<textarea value={typeof value === 'string' ? value : value === null ? '' : JSON.stringify(value)} onChange={(event) => setValues((current) => ({ ...current, [step.key]: event.target.value }))} /></label> : <label>{step.labels[language]}<input type={step.type === 'number' ? 'number' : step.type === 'date' ? 'date' : 'text'} step="any" value={typeof value === 'string' || typeof value === 'number' ? value : ''} onChange={(event) => setValues((current) => ({ ...current, [step.key]: step.type === 'number' ? (event.target.value === '' ? null : Number(event.target.value)) : event.target.value }))} /></label>}
+            {step.type === 'boolean' ? <label className="check"><input type="checkbox" checked={value === true} onChange={(event) => setValues((current) => ({ ...current, [step.key]: event.target.checked }))} />{step.labels[language]}</label> : step.type === 'photo' || step.type === 'attachment' ? <label>{t('attachFile')}<input type="file" accept={step.type === 'photo' ? 'image/*' : '.csv,.xml,.json,.pdf,.png,.jpg,.jpeg,.txt'} capture={step.type === 'photo' ? 'environment' : undefined} onChange={(event) => setFiles((current) => ({ ...current, [step.key]: event.target.files?.[0] ?? null }))} />{files[step.key] && <span>{files[step.key]?.name}</span>}</label> : step.type === 'list' ? <label>{step.labels[language]}<select value={typeof value === 'string' ? value : ''} onChange={(event) => setValues((current) => ({ ...current, [step.key]: event.target.value }))}><option value="">—</option>{step.options?.map((option) => <option key={option.value} value={option.value}>{option.labels[language]}</option>)}</select></label> : step.type === 'table' ? <label>{step.labels[language]}<textarea value={typeof value === 'string' ? value : value === null ? '' : JSON.stringify(value)} onChange={(event) => setValues((current) => ({ ...current, [step.key]: event.target.value }))} /></label> : <label>{step.labels[language]}<input type={step.type === 'number' ? 'number' : step.type === 'date' ? 'date' : 'text'} step="any" value={typeof value === 'string' || typeof value === 'number' ? value : ''} onChange={(event) => setValues((current) => ({ ...current, [step.key]: step.type === 'number' ? (event.target.value === '' ? null : Number(event.target.value)) : event.target.value }))} /></label>}
             <div className="button-row"><button className="secondary" onClick={() => openScanner(step.key)}>{t('scan')}</button><button onClick={() => void saveStep(step)} disabled={executionStatus !== 'in_progress'}>{t('saveResult')}</button></div>
             {latest && <div className="result-meta"><label>{t('correctionReason')}<input value={correctionReasons[step.key] ?? ''} onChange={(event) => setCorrectionReasons((current) => ({ ...current, [step.key]: event.target.value }))} /></label><p className="muted">v{latest.version} · {latest.synced ? t('online') : t('pending')} {latest.conflict ? `· ${t('conflicts')}` : ''}</p></div>}
           </article>;
         })}</div>
-        <form className="panel" onSubmit={(event) => { event.preventDefault(); void addDeviation(); }}><h2>{t('deviation')}</h2><div className="form-grid"><label>{t('steps')}<select value={deviation.stepKey} onChange={(event) => setDeviation((current) => ({ ...current, stepKey: event.target.value }))}><option value="">—</option>{selected.payload.protocol.content.steps.map((step) => <option key={step.key} value={step.key}>{step.labels[language]}</option>)}</select></label><label>{t('externalReference')}<input value={deviation.externalReference} onChange={(event) => setDeviation((current) => ({ ...current, externalReference: event.target.value }))} /></label><label className="wide">{t('description')}<textarea required minLength={3} value={deviation.description} onChange={(event) => setDeviation((current) => ({ ...current, description: event.target.value }))} /></label><label className="wide">{t('justification')}<textarea required minLength={3} value={deviation.justification} onChange={(event) => setDeviation((current) => ({ ...current, justification: event.target.value }))} /></label><label className="wide">{t('impact')}<textarea value={deviation.impact} onChange={(event) => setDeviation((current) => ({ ...current, impact: event.target.value }))} /></label></div><button type="submit">{t('addDeviation')}</button></form>
-        <div className="panel"><h2>{t('onlineActions')}</h2><p className="muted">{t('onlineOnly')}</p><div className="form-grid"><label>{t('signaturePassword')}<input type="password" value={signaturePassword} onChange={(event) => setSignaturePassword(event.target.value)} autoComplete="current-password" /></label><label>{t('mfaCode')}<input value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} autoComplete="one-time-code" placeholder={t('mfaHint')} /></label><label>{t('conclusion')}<textarea value={reportConclusion} onChange={(event) => setReportConclusion(event.target.value)} /></label><label>{t('report')}<select value={reportId} onChange={(event) => setReportId(event.target.value)}><option value="">—</option>{reports.map((report) => <option key={report.id} value={report.id}>v{report.version} · {report.status} · {report.id}</option>)}</select></label></div>{reportId && !reportDownloadReady && <p className="muted">{t('reportApprovalRequired')}</p>}<div className="button-row">{online && <>{onlineTargets.map((target) => <button key={target} className="secondary" onClick={() => void onlineStatus(target)}>{target}</button>)}<button onClick={() => void generateReport()} disabled={!reportConclusion || executionStatus !== 'report_draft'}>{t('generateReport')}</button><button className="secondary" onClick={() => void downloadReport('pdf')} disabled={!reportDownloadReady}>{t('downloadReport')}</button><button className="secondary" onClick={() => void downloadReport('dossier')} disabled={!reportDownloadReady}>{t('downloadDossier')}</button></>}</div></div>
+        <form className="panel" onSubmit={(event) => { event.preventDefault(); void addDeviation(); }}><h2>{t('deviation')}</h2><div className="form-grid"><label>{t('steps')}<select value={deviation.stepKey} onChange={(event) => setDeviation((current) => ({ ...current, stepKey: event.target.value }))}><option value="">—</option>{selected.payload.protocol.content.steps.map((step) => <option key={step.key} value={step.key}>{step.labels[language]}</option>)}</select></label><label>{t('externalReference')}<input value={deviation.externalReference} onChange={(event) => setDeviation((current) => ({ ...current, externalReference: event.target.value }))} /></label><label>{t('dueAt')}<input type="datetime-local" value={deviation.dueAt} onChange={(event) => setDeviation((current) => ({ ...current, dueAt: event.target.value }))} /></label><label className="wide">{t('description')}<textarea required minLength={3} value={deviation.description} onChange={(event) => setDeviation((current) => ({ ...current, description: event.target.value }))} /></label><label className="wide">{t('justification')}<textarea required minLength={3} value={deviation.justification} onChange={(event) => setDeviation((current) => ({ ...current, justification: event.target.value }))} /></label><label className="wide">{t('impact')}<textarea value={deviation.impact} onChange={(event) => setDeviation((current) => ({ ...current, impact: event.target.value }))} /></label></div><button type="submit">{t('addDeviation')}</button></form>
+        <div className="panel"><h2>{t('onlineActions')}</h2><p className="muted">{t('onlineOnly')}</p><div className="form-grid"><label>{t('signaturePassword')}<input type="password" value={signaturePassword} onChange={(event) => setSignaturePassword(event.target.value)} autoComplete="current-password" /></label><label>{t('mfaCode')}<input value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} autoComplete="one-time-code" placeholder={t('mfaHint')} /></label>{reportProposal && <p className="muted" role="status">{t('proposedConclusion')}: <strong>{reportProposal.label}</strong></p>}<label>{t('conclusion')}<textarea value={reportConclusion} onChange={(event) => setReportConclusion(event.target.value)} /></label><label>{t('report')}<select value={reportId} onChange={(event) => setReportId(event.target.value)}><option value="">—</option>{reports.map((report) => <option key={report.id} value={report.id}>v{report.version} · {report.status} · {report.id}</option>)}</select></label></div>{reportId && !reportDownloadReady && <p className="muted">{t('reportApprovalRequired')}</p>}<div className="button-row">{online && <>{onlineTargets.map((target) => <button key={target} className="secondary" onClick={() => void onlineStatus(target)}>{target}</button>)}{hasPermission(user, 'report.submit') && <button onClick={() => void generateReport()} disabled={!reportConclusion || executionStatus !== 'report_draft'}>{t('generateReport')}</button>}<button className="secondary" onClick={() => void downloadReport('pdf')} disabled={!reportDownloadReady}>{t('downloadReport')}</button><button className="secondary" onClick={() => void downloadReport('dossier')} disabled={!reportDownloadReady}>{t('downloadDossier')}</button></>}</div></div>
         {online && hasPermission(user, 'inspection.read') && <Suspense fallback={<p className="muted">Loading…</p>}><TraceabilityPanel session={session} online={online} language={language} protocolId={selected.payload.protocol.id} /></Suspense>}
       </section>}
       {tab === 'operations' && <Suspense fallback={<p className="muted">Loading…</p>}><OperationsPanel session={session} online={online} language={language} protocolId={selected?.payload.protocol.id ?? null} /></Suspense>}
       {tab === 'workflows' && <Suspense fallback={<p className="muted">Loading…</p>}><WorkflowPanel session={session} online={online} language={language} protocolId={selected?.payload.protocol.id ?? null} /></Suspense>}
       {tab === 'sync' && <section><div className="section-heading"><h1>{t('sync')}</h1><button onClick={() => void sync()} disabled={!online || conflicts.length > 0}>{t('syncNow')}</button></div><p className="muted">{pendingCount} {t('pending')} · {t('device')} {session.deviceId}</p><div className="panel"><h2>{t('conflicts')}</h2>{conflicts.length === 0 ? <p>—</p> : conflicts.map((record) => <div className="conflict" key={record.event.id}><strong>{record.event.entity_type}</strong><code>{record.event.id}</code><p className="muted">{t('version')} de base: {record.event.base_version}</p><div className="form-grid"><label>{t('currentVersion')}<input type="number" min="0" value={conflictVersions[record.event.id] ?? ''} onChange={(event) => setConflictVersions((current) => ({ ...current, [record.event.id]: event.target.value }))} /></label><label>{t('reason')}<input value={conflictReasons[record.event.id] ?? ''} onChange={(event) => setConflictReasons((current) => ({ ...current, [record.event.id]: event.target.value }))} /></label></div><div className="button-row"><button onClick={() => void resolve(record.event.id)}>{t('resolve')}</button><button className="secondary" onClick={() => void cancel(record.event.id)}>{t('cancel')}</button></div></div>)}</div><div className="panel"><h2>{t('event')}</h2>{outbox.length === 0 ? <p>—</p> : <ul>{outbox.map((record) => <li key={record.event.id}><span className={`badge ${record.status === 'conflict' ? 'danger' : 'warning'}`}>{record.status}</span> {record.event.entity_type} · {record.event.entity_id} · v{record.event.base_version}</li>)}</ul>}</div><div className="panel"><h2>{t('lastSync')}</h2>{receipts.length === 0 ? <p>{t('noReceipt')}</p> : receipts.map((receipt) => <div key={receipt.batch_id} className="receipt"><strong>{receipt.status}</strong><span>{displayDate(receipt.server_time, language)}</span><code>{receipt.batch_id}</code><span>{receipt.accepted_event_ids.length} ✓</span></div>)}</div></section>}
-      {tab === 'admin' && <section><div className="section-heading"><h1>{t('administration')}</h1><div className="button-row"><button className="secondary" onClick={() => void loadAudit()} disabled={!online}>{t('audit')}</button><button className="secondary" onClick={() => void verifyAudit()} disabled={!online}>{t('verifyAudit')}</button><button className="secondary" onClick={() => void exportAudit()} disabled={!online || !selected}>{t('exportAudit')}</button></div></div>{auditVerification && <p className="success">{auditVerification}</p>}<div className="panel"><h2>{t('audit')}</h2>{auditEvents.length === 0 ? <p>—</p> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Action</th><th>Entity</th><th>User</th><th>Hash</th></tr></thead><tbody>{auditEvents.map((event) => <tr key={event.id}><td>{displayDate(event.occurred_at, language)}</td><td>{event.action}</td><td>{event.entity_type}/{event.entity_id}</td><td>{event.user_id}</td><td><code>{event.hash.slice(0, 12)}…</code></td></tr>)}</tbody></table></div>}</div><Suspense fallback={<p className="muted">Loading…</p>}><MfaPanel session={session} online={online} language={language} onVaultInvalidated={() => void logout()} /></Suspense></section>}
+      {tab === 'admin' && <section><div className="section-heading"><h1>{t('administration')}</h1><div className="button-row">{hasPermission(user, 'audit.read') && <button className="secondary" onClick={() => void loadAudit()} disabled={!online}>{t('audit')}</button>}{hasPermission(user, 'quality.audit.verify') && <button className="secondary" onClick={() => void verifyAudit()} disabled={!online}>{t('verifyAudit')}</button>}{hasPermission(user, 'audit.read') && <button className="secondary" onClick={() => void exportAudit()} disabled={!online || !selected}>{t('exportAudit')}</button>}</div></div>{auditVerification && <p className="success">{auditVerification}</p>}<div className="panel"><h2>{t('audit')}</h2>{auditEvents.length === 0 ? <p>—</p> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Action</th><th>Entity</th><th>User</th><th>Hash</th></tr></thead><tbody>{auditEvents.map((event) => <tr key={event.id}><td>{displayDate(event.occurred_at, language)}</td><td>{event.action}</td><td>{event.entity_type}/{event.entity_id}</td><td>{event.user_id}</td><td><code>{event.hash.slice(0, 12)}…</code></td></tr>)}</tbody></table></div>}</div><Suspense fallback={<p className="muted">Loading…</p>}><MfaPanel session={session} online={online} language={language} onVaultInvalidated={() => void logout()} /></Suspense></section>}
     </main>
     {scanOpen && <Suspense fallback={<p className="muted">Loading…</p>}><Scanner opener={scannerOpener.current} hint={t('scanHint')} errorLabel={t('cameraError')} closeLabel={t('close')} onClose={() => setScanOpen(false)} onScan={(value) => { if (scanStep) setValues((current) => ({ ...current, [scanStep]: value })); else setSearch(value); }} /></Suspense>}
   </div>;

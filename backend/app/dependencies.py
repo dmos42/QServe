@@ -101,3 +101,20 @@ def authorize(
         context.user, permission, site_id, domain, at, allow_shared_global
     ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
+
+
+def authorize_site(context: AuthContext, permission: str, site_id: UUID) -> None:
+    current = utcnow()
+    for assignment in context.user.roles:
+        if assignment.expires_at is not None and as_utc(assignment.expires_at) <= current:
+            continue
+        if assignment.site_id is not None and assignment.site_id != site_id:
+            continue
+        permissions = assignment.role.permissions or []
+        if (
+            permission in permissions
+            or "*" in permissions
+            or any(item.endswith(".*") and permission.startswith(item[:-1]) for item in permissions)
+        ):
+            return
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")

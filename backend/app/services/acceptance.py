@@ -7,7 +7,8 @@ import tokenize
 from collections.abc import Callable
 from typing import Any, cast
 
-FIELD_TYPES = {"text", "number", "date", "boolean", "photo", "attachment", "table", "list"}
+from app.services.fields import exact_keys, validate_report_config, validate_step_definition
+
 NUMBER_PATTERN = re.compile(
     r"(?:(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?)|(?:\.\d(?:_?\d)*))(?:[eE][+-]?\d(?:_?\d)*)?"
 )
@@ -341,28 +342,27 @@ def evaluate_acceptance(rule: dict[str, Any] | None, raw_value: Any) -> str:
 
 
 def validate_template_content(content: dict[str, Any]) -> None:
-    steps = content.get("steps")
-    if not isinstance(steps, list) or not steps:
-        raise ValueError("At least one step is required")
+    validated = exact_keys(
+        content, {"steps", "instrument_policy", "execution_order", "report"}, {"steps"}
+    )
+    steps = validated["steps"]
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 200:
+        raise ValueError("Between 1 and 200 steps are required")
+    execution_order = validated.get("execution_order", "free")
+    if not isinstance(execution_order, str) or execution_order not in {"free", "sequential"}:
+        raise ValueError("Invalid execution order")
+    policy = validated.get("instrument_policy", "block")
+    if not isinstance(policy, str) or policy not in {"block", "warning"}:
+        raise ValueError("Invalid instrument policy")
+    if "report" in validated:
+        validate_report_config(validated["report"])
     keys: set[str] = set()
     for step in steps:
-        if not isinstance(step, dict):
-            raise ValueError("Invalid step")
-        key = step.get("key")
-        if not isinstance(key, str) or not key or len(key) > 100 or key in keys:
-            raise ValueError("Step keys must be unique, non-empty and at most 100 characters")
+        validate_step_definition(step)
+        key = step["key"]
+        if key in keys:
+            raise ValueError("Step keys must be unique")
         keys.add(key)
-        if step.get("type") not in FIELD_TYPES:
-            raise ValueError("Unsupported field type")
-        labels = step.get("labels", {})
-        if (
-            not isinstance(labels, dict)
-            or not isinstance(labels.get("fr"), str)
-            or not labels.get("fr")
-            or not isinstance(labels.get("en"), str)
-            or not labels.get("en")
-        ):
-            raise ValueError("French and English labels are required")
         rule = step.get("acceptance")
         if rule is not None:
             validate_acceptance_rule(rule)

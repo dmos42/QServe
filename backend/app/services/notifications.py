@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import smtplib
 import ssl
-from collections.abc import Sequence
+from collections.abc import Iterable
 from email.message import EmailMessage
+from itertools import islice
 from typing import Any
 from uuid import UUID
 
@@ -45,18 +46,18 @@ def dedupe(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def create_notification(
+def create_notification_entry(
     db: Session,
     user: User,
     kind: str,
     title: LocalizedText,
     body: LocalizedText,
     key: str,
-) -> Notification:
+) -> tuple[Notification, bool]:
     dedupe_key = dedupe(f"{kind}:{key}:{user.id}")
     existing = db.scalar(select(Notification).where(Notification.dedupe_key == dedupe_key))
     if existing is not None:
-        return existing
+        return existing, False
     item = Notification(
         user_id=user.id,
         kind=kind,
@@ -66,7 +67,18 @@ def create_notification(
     )
     db.add(item)
     db.flush()
-    return item
+    return item, True
+
+
+def create_notification(
+    db: Session,
+    user: User,
+    kind: str,
+    title: LocalizedText,
+    body: LocalizedText,
+    key: str,
+) -> Notification:
+    return create_notification_entry(db, user, kind, title, body, key)[0]
 
 
 def notify_users(
@@ -112,29 +124,15 @@ def notify_protocol_status(db: Session, protocol: Protocol, actor_id: UUID) -> N
     )
 
 
-def notify_requalification(db: Session, asset: Asset, kind: str, due_at: Any) -> list[Notification]:
-    due = due_at.isoformat() if hasattr(due_at, "isoformat") else str(due_at)
-    return notify_users(
-        db,
-        "asset.read",
-        asset.site_id,
-        asset.domain,
-        kind,
-        {
-            "fr": "Échéance de qualification ou d’étalonnage",
-            "en": "Qualification or calibration due date",
-        },
-        {
-            "fr": f"{asset.code} — {asset.name}: échéance {due}.",
-            "en": f"{asset.code} — {asset.name}: due date {due}.",
-        },
-        f"asset:{asset.id}:{kind}:{due}",
-    )
+def notify_requalification(
+    db: Session, asset: Asset, kind: str, due_at: Any, threshold: int = 0
+) -> list[Notification]:
+    return notify_requalification_batch(db, [(asset, kind, due_at, threshold)])
 
 
 def notify_requalification_batch(
     db: Session,
-    entries: Sequence[tuple[Asset, str, Any]],
+    entries: Iterable[tuple[Asset, str, Any, int]],
     batch_size: int = 50,
 ) -> list[Notification]:
     users = (
@@ -144,29 +142,33 @@ def notify_requalification_batch(
     )
     recipients = [user for user in users if user_can_authenticate(user)]
     created: list[Notification] = []
-    for offset in range(0, len(entries), batch_size):
+    iterator = iter(entries)
+    while batch := list(islice(iterator, batch_size)):
         candidates: list[tuple[User, str, str, str, str]] = []
         candidate_keys: set[str] = set()
-        for asset, kind, due_at in entries[offset : offset + batch_size]:
+        for asset, kind, due_at, threshold in batch:
             due = due_at.isoformat() if hasattr(due_at, "isoformat") else str(due_at)
+            stage = "OVERDUE" if threshold == 0 else f"J{threshold}"
             for user in recipients:
                 if not user_has_permission(user, "asset.read", asset.site_id, asset.domain):
                     continue
-                key = dedupe(f"{kind}:asset:{asset.id}:{kind}:{due}:{user.id}")
+                key = dedupe(
+                    f"{kind}:asset:{asset.id}:{kind}:{due}:threshold:{threshold}:{user.id}"
+                )
                 if key in candidate_keys:
                     continue
                 candidate_keys.add(key)
                 title = localized(
                     {
-                        "fr": "Échéance de qualification ou d’étalonnage",
-                        "en": "Qualification or calibration due date",
+                        "fr": f"Échéance de qualification ou d’étalonnage — {stage}",
+                        "en": f"Qualification or calibration due date — {stage}",
                     },
                     user.language,
                 )
                 body = localized(
                     {
-                        "fr": f"{asset.code} — {asset.name}: échéance {due}.",
-                        "en": f"{asset.code} — {asset.name}: due date {due}.",
+                        "fr": f"{asset.code} — {asset.name}: échéance {due} ({stage}).",
+                        "en": f"{asset.code} — {asset.name}: due date {due} ({stage}).",
                     },
                     user.language,
                 )

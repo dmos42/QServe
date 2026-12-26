@@ -151,6 +151,10 @@ def template_content() -> dict[str, Any]:
                 "key": "visual",
                 "type": "list",
                 "labels": {"fr": "Contrôle visuel", "en": "Visual check"},
+                "options": [
+                    {"value": "OK", "labels": {"fr": "Conforme", "en": "Conformant"}},
+                    {"value": "KO", "labels": {"fr": "Non conforme", "en": "Non-conformant"}},
+                ],
                 "acceptance": {"operator": "eq", "value": "OK"},
             },
         ],
@@ -181,12 +185,14 @@ def create_asset(
     return response.json()
 
 
-def create_effective_template(env: Environment) -> dict[str, Any]:
+def create_effective_template(
+    env: Environment, content: dict[str, Any] | None = None
+) -> dict[str, Any]:
     payload = {
         "code": "IQOQ-001",
         "domain": "equipment",
         "site_id": str(env.site.id),
-        "content": template_content(),
+        "content": content if content is not None else template_content(),
     }
     response = env.client.post("/api/templates", json=payload, headers=env.headers("author"))
     assert response.status_code == 201, response.text
@@ -212,10 +218,12 @@ def create_effective_template(env: Environment) -> dict[str, Any]:
     return response.json()
 
 
-def create_running_protocol(env: Environment) -> tuple[dict[str, Any], dict[str, Any]]:
+def create_running_protocol(
+    env: Environment, content: dict[str, Any] | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
     asset = create_asset(env)
     create_asset(env, code="INST-001", parent_id=UUID(asset["id"]), asset_type="instrument")
-    template = create_effective_template(env)
+    template = create_effective_template(env, content)
     response = env.client.post(
         "/api/protocols",
         json={"template_id": template["id"], "asset_id": asset["id"], "requalification_months": 12},

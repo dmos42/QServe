@@ -69,6 +69,9 @@ export interface Asset {
   qualification_status: string;
   qualification_due_at: string | null;
   calibration_valid_until: string | null;
+  requalification_months?: number | null;
+  risk_class?: 'low' | 'medium' | 'high' | 'critical' | null;
+  alert_thresholds?: number[];
   attributes: Record<string, JsonValue>;
   version: number;
   deleted_at?: string | null;
@@ -82,12 +85,43 @@ export interface AcceptanceRule {
   expression?: string;
 }
 
+export interface FieldOption {
+  value: string;
+  labels: { fr: string; en: string };
+}
+
+export interface FieldColumn {
+  key: string;
+  type: 'text' | 'number' | 'date' | 'boolean' | 'list';
+  labels: { fr: string; en: string };
+  options?: FieldOption[];
+}
+
+export interface FieldPrefill {
+  source: 'asset' | 'parent' | 'site';
+  field: 'code' | 'name' | 'domain' | 'asset_type' | 'attribute';
+  attribute?: string;
+}
+
 export interface ProtocolStep {
   key: string;
   type: 'text' | 'number' | 'date' | 'boolean' | 'photo' | 'attachment' | 'table' | 'list';
   labels: { fr: string; en: string };
   acceptance?: AcceptanceRule;
   requires_second_operator?: boolean;
+  prefill?: FieldPrefill;
+  options?: FieldOption[];
+  columns?: FieldColumn[];
+}
+
+export interface ProtocolContent {
+  steps: ProtocolStep[];
+  instrument_policy?: 'block' | 'warning';
+  execution_order?: 'free' | 'sequential';
+  report?: {
+    title: { fr: string; en: string };
+    introduction: { fr: string; en: string };
+  };
 }
 
 export interface Protocol {
@@ -103,7 +137,8 @@ export interface Protocol {
   domain: string;
   status: string;
   version: number;
-  content: { steps: ProtocolStep[]; instrument_policy?: 'block' | 'warning' };
+  content: ProtocolContent;
+  prefill_values?: Record<string, JsonValue>;
   content_hash: string;
   created_by: string;
   current_step: number;
@@ -120,7 +155,7 @@ export interface Template {
   version: number;
   domain: string;
   status: string;
-  content: { steps: ProtocolStep[] };
+  content: ProtocolContent;
   content_hash: string;
 }
 
@@ -184,6 +219,14 @@ export interface LocalResult {
   cancelled?: boolean;
 }
 
+export interface ConclusionProposal {
+  code: string;
+  label: string;
+  incomplete_steps: string[];
+  non_conformant_steps: string[];
+  open_deviation_ids: string[];
+}
+
 export interface Report {
   id: string;
   protocol_id: string;
@@ -192,6 +235,7 @@ export interface Report {
   status: string;
   pdf_sha256: string;
   manifest: Record<string, JsonValue>;
+  proposed_conclusion?: ConclusionProposal | null;
   created_by: string;
   approved_by: string | null;
   approved_at: string | null;
@@ -260,6 +304,42 @@ export interface WorkflowTask {
   updated_at: string;
 }
 
+export interface Deviation {
+  id: string;
+  protocol_id: string;
+  step_key: string | null;
+  description: string;
+  impact: Record<string, JsonValue>;
+  justification: string;
+  status: 'open' | 'approved' | 'rejected';
+  version: number;
+  external_reference: string | null;
+  created_by: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  rejection_reason: string | null;
+  due_at: string | null;
+  is_overdue: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskStageMetrics {
+  stage: string;
+  total: number;
+  pending: number;
+  overdue: number;
+  completed: number;
+  average_completion_seconds: number | null;
+}
+
+export interface DeviationMetrics {
+  by_status: Record<string, number>;
+  by_domain: Record<string, Record<string, number>>;
+  average_closure_seconds: number | null;
+  overdue_open: number;
+}
+
 export interface DashboardData {
   generated_at: string;
   counts: {
@@ -268,11 +348,17 @@ export interface DashboardData {
     open_deviations: number;
     requalification_due: number;
     calibration_due: number;
+    pending_tasks: number;
+    overdue_tasks: number;
+    closed_deviations: number;
+    overdue_deviations: number;
     by_status: Record<string, number>;
   };
   requalification: Asset[];
   calibration: Asset[];
-  open_deviations: Array<Record<string, JsonValue>>;
+  open_deviations: Deviation[];
+  task_stages: TaskStageMetrics[];
+  deviation_metrics: DeviationMetrics;
 }
 
 export interface NotificationItem {
