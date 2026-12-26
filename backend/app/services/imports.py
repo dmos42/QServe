@@ -17,8 +17,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
+from app.canonical import canonical_json
 from app.dependencies import AuthContext, authorize
-from app.models import Asset, QualificationStatus, Site, alert_thresholds
+from app.models import Asset, AuditEvent, QualificationStatus, Site, alert_thresholds, utcnow
 from app.schemas import AssetCreate, AssetUpdate, asset_payload
 
 MAX_IMPORT_ROWS = 10_000
@@ -264,6 +265,7 @@ def validate_asset_rows(
                 "alert_thresholds": thresholds,
                 "attributes": attributes,
                 "current": current,
+                "base_version": current.version if current is not None else 0,
             }
             if current is not None:
                 version = int(_row_value(row, fields, "version") or 0)
@@ -435,16 +437,6 @@ def apply_asset_rows(
                 db.flush()
                 row["asset"] = asset
                 created += 1
-                record_audit(
-                    db,
-                    "asset.imported",
-                    "asset",
-                    asset.id,
-                    context.user.id,
-                    new_value=asset_payload(asset),
-                    request_id=request_id,
-                    site_id=asset.site_id,
-                )
             else:
                 update: AssetUpdate = row["update"]
                 before = asset_payload(current)
@@ -459,18 +451,7 @@ def apply_asset_rows(
                 current.version += 1
                 updated += 1
                 row["asset"] = current
-                record_audit(
-                    db,
-                    "asset.imported_update",
-                    "asset",
-                    current.id,
-                    context.user.id,
-                    old_value=before,
-                    new_value=asset_payload(current),
-                    reason=update.change_reason,
-                    request_id=request_id,
-                    site_id=current.site_id,
-                )
+                row["audit_old_value"] = before
         rows_by_code = {str(row["code"]): row for row in rows}
         for row in rows:
             item_asset: Asset = row["asset"]
@@ -479,11 +460,205 @@ def apply_asset_rows(
             parent = parent_row.get("asset") if parent_row else row.get("parent_resolved")
             item_asset.parent_id = parent.id if parent is not None else None
         db.flush()
+        for row in rows:
+            audited_asset: Asset = row["asset"]
+            existing: Asset | None = row["current"]
+            if existing is None:
+                record_audit(
+                    db,
+                    "asset.imported",
+                    "asset",
+                    audited_asset.id,
+                    context.user.id,
+                    new_value=asset_payload(audited_asset),
+                    request_id=request_id,
+                    site_id=audited_asset.site_id,
+                    domain=audited_asset.domain,
+                )
+            else:
+                change: AssetUpdate = row["update"]
+                record_audit(
+                    db,
+                    "asset.imported_update",
+                    "asset",
+                    audited_asset.id,
+                    context.user.id,
+                    old_value=row["audit_old_value"],
+                    new_value=asset_payload(audited_asset),
+                    reason=change.change_reason,
+                    request_id=request_id,
+                    site_id=audited_asset.site_id,
+                    domain=audited_asset.domain,
+                )
     return {
         "created": created,
         "updated": updated,
         "would_create": sum(1 for row in rows if row["current"] is None),
         "would_update": sum(1 for row in rows if row["current"] is not None),
+    }
+
+
+def _hash(value: Any) -> str:
+    return hashlib.sha256(canonical_json(value)).hexdigest()
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _expected_parent_id(
+    row: dict[str, Any], rows_by_code: dict[str, dict[str, Any]]
+) -> UUID | None:
+    parent_code = row.get("parent_code_resolved")
+    if parent_code:
+        parent_row = rows_by_code.get(str(parent_code))
+        parent = parent_row.get("asset") if parent_row else row.get("parent_resolved")
+    else:
+        parent = row.get("parent_resolved")
+    return parent.id if parent is not None else None
+
+
+def _expected_asset_payload(
+    row: dict[str, Any], rows_by_code: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    policy = row["create"] if row["current"] is None else row["update"]
+    parent_id = _expected_parent_id(row, rows_by_code)
+    return {
+        "site_id": str(row["site_id"]),
+        "parent_id": str(parent_id) if parent_id else None,
+        "asset_type": row["asset_type"],
+        "code": row["code"],
+        "name": row["name"],
+        "domain": row["domain"],
+        "qualification_status": row["qualification_status"].value,
+        "qualification_due_at": _iso(row["qualification_due_at"]),
+        "calibration_valid_until": _iso(row["calibration_valid_until"]),
+        "requalification_months": policy.requalification_months,
+        "risk_class": policy.risk_class,
+        "alert_thresholds": alert_thresholds(policy.alert_thresholds),
+        "attributes": policy.attributes or {},
+        "version": int(row["base_version"]) + 1,
+        "deleted_at": None,
+    }
+
+
+def reconcile_asset_rows(
+    db: Session,
+    rows: list[dict[str, Any]],
+    request_id: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    would_create = sum(1 for row in rows if row["current"] is None)
+    would_update = len(rows) - would_create
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "algorithm": "qserve-asset-reconciliation-1",
+            "source_rows": len(rows),
+            "expected_rows": len(rows),
+            "actual_rows": 0,
+            "audited_rows": 0,
+            "would_create": would_create,
+            "would_update": would_update,
+        }
+    rows_by_code = {str(row["code"]): row for row in rows}
+    entries: list[dict[str, Any]] = []
+    missing_codes: list[str] = []
+    mismatched_codes: list[dict[str, str]] = []
+    expected_ids: set[str] = set()
+    for row in sorted(rows, key=lambda item: str(item["code"])):
+        code = str(row["code"])
+        expected = _expected_asset_payload(row, rows_by_code)
+        expected_hash = _hash(expected)
+        asset_id = row["asset"].id
+        expected_ids.add(str(asset_id))
+        actual = db.scalars(
+            select(Asset)
+            .where(Asset.id == asset_id)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if actual is None:
+            missing_codes.append(code)
+            entries.append({"code": code, "expected": expected_hash, "actual": None})
+            continue
+        payload = asset_payload(actual)
+        actual_subset = {
+            key: payload[key]
+            for key in (
+                "site_id",
+                "parent_id",
+                "asset_type",
+                "code",
+                "name",
+                "domain",
+                "qualification_status",
+                "qualification_due_at",
+                "calibration_valid_until",
+                "requalification_months",
+                "risk_class",
+                "alert_thresholds",
+                "attributes",
+                "version",
+                "deleted_at",
+            )
+        }
+        actual_hash = _hash(actual_subset)
+        entries.append({"code": code, "expected": expected_hash, "actual": actual_hash})
+        if actual_hash != expected_hash:
+            mismatched_codes.append(
+                {"code": code, "expected_sha256": expected_hash, "actual_sha256": actual_hash}
+            )
+    audited_ids = list(
+        db.scalars(
+            select(AuditEvent.entity_id).where(
+                AuditEvent.request_id == request_id,
+                AuditEvent.action.in_(["asset.imported", "asset.imported_update"]),
+            )
+        ).all()
+    )
+    audited_id_set = set(audited_ids)
+    unexpected_ids = sorted(audited_id_set - expected_ids)
+    missing_audit_ids = expected_ids - audited_id_set
+    audit_matches = len(audited_ids) == len(rows) and audited_id_set == expected_ids
+    unexpected_assets = (
+        db.scalars(select(Asset).where(Asset.id.in_(unexpected_ids))).all()
+        if unexpected_ids
+        else []
+    )
+    expected_root = _hash(
+        [{"code": entry["code"], "sha256": entry["expected"]} for entry in entries]
+    )
+    actual_root = _hash(
+        [{"code": entry["code"], "sha256": entry["actual"]} for entry in entries]
+    )
+    status = (
+        "reconciled"
+        if not missing_codes and not mismatched_codes and audit_matches
+        else "discrepancy"
+    )
+    return {
+        "status": status,
+        "algorithm": "qserve-asset-reconciliation-1",
+        "source_rows": len(rows),
+        "expected_rows": len(rows),
+        "actual_rows": len(rows) - len(missing_codes),
+        "audited_rows": len(audited_ids),
+        "unique_audited_rows": len(audited_id_set),
+        "duplicate_audit_rows": len(audited_ids) - len(audited_id_set),
+        "created": would_create,
+        "updated": would_update,
+        "expected_root_sha256": expected_root,
+        "actual_root_sha256": actual_root,
+        "missing_codes": missing_codes,
+        "mismatched_codes": mismatched_codes,
+        "unexpected_codes": sorted(asset.code for asset in unexpected_assets),
+        "missing_audit_codes": sorted(
+            str(row["code"])
+            for row in rows
+            if str(row["asset"].id) in missing_audit_ids
+        ),
+        "audit_count_matches": audit_matches,
+        "verified_at": utcnow().isoformat(),
     }
 
 

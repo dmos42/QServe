@@ -588,6 +588,22 @@ class ImportBatch(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
 
 
+class ImportBatchScope(Base):
+    __tablename__ = "import_batch_scopes"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id", "site_id", "domain", name="uq_import_batch_scope"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    batch_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("import_batches.id"), index=True
+    )
+    site_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sites.id"), nullable=True)
+    domain: Mapped[str | None] = mapped_column(String(80), nullable=True)
+
+
 class Notification(Base):
     __tablename__ = "notifications"
 

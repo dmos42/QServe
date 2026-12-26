@@ -122,6 +122,7 @@ def create_workflow(
         new_value=workflow_payload(workflow),
         request_id=context.request_id,
         site_id=workflow.site_id,
+        domain=workflow.domain,
     )
     db.commit()
     return workflow_payload(workflow)
@@ -193,6 +194,7 @@ def change_workflow_status(
                 reason="Superseded by new effective version",
                 request_id=context.request_id,
                 site_id=previous.site_id,
+                domain=previous.domain,
             )
     if target == "retired":
         workflow.retired_at = utcnow()
@@ -224,6 +226,7 @@ def change_workflow_status(
         reason=payload.reason,
         request_id=context.request_id,
         site_id=workflow.site_id,
+        domain=workflow.domain,
     )
     db.commit()
     result = workflow_payload(workflow)
@@ -341,6 +344,7 @@ def evaluate_task_reminders(
         new_value={"candidates": candidates, "notifications_created": created},
         request_id=context.request_id,
         site_id=site_id,
+        domain=domain,
     )
     db.commit()
     return {"candidates": candidates, "notifications_created": created}
@@ -394,6 +398,7 @@ def complete_task(
         reason=payload.reason,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     result = task_payload(task)
@@ -442,6 +447,7 @@ def delegate_task(
         reason=payload.reason,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return task_payload(task)

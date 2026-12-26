@@ -10,9 +10,11 @@ from sqlalchemy.orm import Session, joinedload
 from app.audit import record_audit, verify_audit_chain
 from app.db import get_db
 from app.dependencies import AuthContext, authorize, get_auth_context
-from app.models import AuditEvent, AuthSession, OfflineGrant, Role, User, UserRole, utcnow
+from app.models import AuthSession, OfflineGrant, Role, User, UserRole, utcnow
 from app.schemas import RoleCreate, UserCreate, UserRoleCreate, user_payload
 from app.security import hash_password
+from app.services.audit_log import audit_page as query_audit_page
+from app.services.audit_log import export_audit as export_audit_csv
 from app.services.spreadsheet import spreadsheet_cell
 
 router = APIRouter(prefix="/api", tags=["administration"])
@@ -113,6 +115,7 @@ def assign_role(
         },
         request_id=context.request_id,
         site_id=payload.site_id,
+        domain=payload.domain,
     )
     db.commit()
     return {"id": str(assignment.id), "user_id": str(user.id), "role": role.name}
@@ -212,47 +215,59 @@ def access_review(
     )
 
 
+@router.get("/audit/page")
+def list_audit_page(
+    entity_type: str | None = Query(default=None, max_length=60),
+    entity_id: str | None = Query(default=None, max_length=120),
+    action: str | None = Query(default=None, max_length=100),
+    site_id: UUID | None = None,
+    domain: str | None = Query(default=None, max_length=80),
+    critical: bool = False,
+    after: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    context: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    return query_audit_page(
+        db,
+        context,
+        site_id,
+        domain,
+        entity_type,
+        entity_id,
+        action,
+        critical,
+        after,
+        limit,
+    )
+
+
 @router.get("/audit")
 def list_audit(
-    entity_type: str | None = None,
-    entity_id: str | None = None,
-    action: str | None = None,
+    entity_type: str | None = Query(default=None, max_length=60),
+    entity_id: str | None = Query(default=None, max_length=120),
+    action: str | None = Query(default=None, max_length=100),
     site_id: UUID | None = None,
+    domain: str | None = Query(default=None, max_length=80),
+    critical: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
-    authorize(context, "audit.read", site_id)
-    statement = select(AuditEvent).order_by(AuditEvent.id.desc()).limit(limit)
-    if entity_type:
-        statement = statement.where(AuditEvent.entity_type == entity_type)
-    if entity_id:
-        statement = statement.where(AuditEvent.entity_id == entity_id)
-    if action:
-        statement = statement.where(AuditEvent.action == action)
-    if site_id:
-        statement = statement.where(AuditEvent.site_id == site_id)
-    events = db.scalars(statement).all()
-    return [
-        {
-            "id": item.id,
-            "event_id": str(item.event_id),
-            "occurred_at": item.occurred_at.isoformat(),
-            "user_id": str(item.user_id) if item.user_id else None,
-            "site_id": str(item.site_id) if item.site_id else None,
-            "entity_type": item.entity_type,
-            "entity_id": item.entity_id,
-            "action": item.action,
-            "old_value": item.old_value,
-            "new_value": item.new_value,
-            "reason": item.reason,
-            "device_id": item.device_id,
-            "details": item.details,
-            "previous_hash": item.previous_hash,
-            "hash": item.hash,
-        }
-        for item in events
-    ]
+    result = query_audit_page(
+        db,
+        context,
+        site_id,
+        domain,
+        entity_type,
+        entity_id,
+        action,
+        critical,
+        None,
+        limit,
+    )
+    events: list[dict[str, Any]] = result["events"]
+    return events
 
 
 @router.get("/audit/verify")
@@ -266,60 +281,22 @@ def verify_audit(
 
 @router.get("/audit/export")
 def export_audit(
-    entity_id: str,
-    entity_type: str,
+    entity_id: str | None = Query(default=None, max_length=120),
+    entity_type: str | None = Query(default=None, max_length=60),
+    action: str | None = Query(default=None, max_length=100),
+    site_id: UUID | None = None,
+    domain: str | None = Query(default=None, max_length=80),
+    critical: bool = False,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> Response:
-    authorize(context, "audit.read")
-    events = db.scalars(
-        select(AuditEvent)
-        .where(AuditEvent.entity_type == entity_type, AuditEvent.entity_id == entity_id)
-        .order_by(AuditEvent.id)
-    ).all()
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(
-        [
-            "id",
-            "occurred_at",
-            "user_id",
-            "action",
-            "old_value",
-            "new_value",
-            "reason",
-            "previous_hash",
-            "hash",
-        ]
-    )
-    for item in events:
-        writer.writerow(
-            [
-                item.id,
-                item.occurred_at.isoformat(),
-                item.user_id,
-                spreadsheet_cell(item.action),
-                spreadsheet_cell(item.old_value),
-                spreadsheet_cell(item.new_value),
-                spreadsheet_cell(item.reason),
-                item.previous_hash,
-                item.hash,
-            ]
-        )
-    record_audit(
+    return export_audit_csv(
         db,
-        "audit.exported",
+        context,
+        site_id,
+        domain,
         entity_type,
         entity_id,
-        context.user.id,
-        request_id=context.request_id,
-        details={"count": len(events)},
-    )
-    db.commit()
-    return Response(
-        content=output.getvalue(),
-        media_type="text/csv; charset=utf-8",
-        headers={
-            "Content-Disposition": f"attachment; filename=audit-{entity_type}-{entity_id}.csv"
-        },
+        action,
+        critical,
     )

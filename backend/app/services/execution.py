@@ -176,6 +176,7 @@ def create_result(
         request_id=request_id,
         device_id=payload.device_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
         details={
             "step_key": payload.step_key,
             "acceptance_status": acceptance,
@@ -243,6 +244,7 @@ def create_deviation(
         request_id=request_id,
         device_id=payload.device_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
         details={"device_time": payload.device_time.isoformat() if payload.device_time else None},
     )
     return deviation

@@ -275,6 +275,7 @@ def create_signature(
         new_value=manifest,
         request_id=request_id,
         site_id=site_id,
+        domain=domain,
         details={"entity_type": entity_type, "entity_id": str(entity_id), "meaning": meaning},
     )
     return signature

@@ -18,6 +18,7 @@ os.environ["QSERVE_ENVIRONMENT"] = "testing"
 os.environ["QSERVE_DATABASE_URL"] = f"sqlite:///{TEST_ROOT / 'test.db'}"
 os.environ["QSERVE_STORAGE_PATH"] = str(TEST_ROOT / "storage")
 os.environ["QSERVE_SIGNING_PRIVATE_KEY"] = base64.b64encode(bytes(range(32))).decode()
+os.environ["QSERVE_BACKUP_ENCRYPTION_KEY"] = base64.b64encode(bytes(range(32, 64))).decode()
 os.environ["QSERVE_AUTO_CREATE_TABLES"] = "true"
 
 from app import security

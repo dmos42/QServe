@@ -1,7 +1,9 @@
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID
 
 import sqlalchemy as sa
 
@@ -70,7 +72,7 @@ def test_fresh_sqlite_migration_round_trip(tmp_path: Path) -> None:
 
     migrate("head")
     revision, protocols, assets, deviations, indexes = schema()
-    assert revision == "0012_alert_thresholds"
+    assert revision == "0013_import_reconciliation"
     assert "prefill_values" in protocols
     assert {"requalification_months", "risk_class", "alert_thresholds"}.issubset(assets)
     assert "due_at" in deviations
@@ -84,10 +86,73 @@ def test_fresh_sqlite_migration_round_trip(tmp_path: Path) -> None:
     assert "due_at" not in deviations
     assert "ix_deviations_due_at" not in indexes
 
+    legacy_batch_id = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+    legacy_site_id = UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+    legacy_batches = sa.table(
+        "import_batches",
+        sa.column("id", sa.Uuid),
+        sa.column("original_name", sa.String),
+        sa.column("sha256", sa.String),
+        sa.column("storage_uri", sa.Text),
+        sa.column("kind", sa.String),
+        sa.column("mapping", sa.JSON),
+        sa.column("status", sa.String),
+        sa.column("total_rows", sa.Integer),
+        sa.column("success_count", sa.Integer),
+        sa.column("error_count", sa.Integer),
+        sa.column("report", sa.JSON),
+        sa.column("created_by", sa.Uuid),
+        sa.column("created_at", sa.DateTime),
+    )
+    engine = sa.create_engine(url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                legacy_batches.insert().values(
+                    id=legacy_batch_id,
+                    original_name="legacy.xlsx",
+                    sha256="a" * 64,
+                    storage_uri="memory://legacy",
+                    kind="assets",
+                    mapping={},
+                    status="completed",
+                    total_rows=1,
+                    success_count=1,
+                    error_count=0,
+                    report={
+                        "scopes": [
+                            {"site_id": str(legacy_site_id), "domain": "equipment"}
+                        ]
+                    },
+                    created_by=UUID("cccccccc-cccc-cccc-cccc-cccccccccccc"),
+                    created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                )
+            )
+    finally:
+        engine.dispose()
+
     migrate("head")
     revision, protocols, assets, deviations, indexes = schema()
-    assert revision == "0012_alert_thresholds"
+    assert revision == "0013_import_reconciliation"
     assert "prefill_values" in protocols
     assert {"requalification_months", "risk_class", "alert_thresholds"}.issubset(assets)
     assert "due_at" in deviations
     assert "ix_deviations_due_at" in indexes
+    legacy_scopes = sa.table(
+        "import_batch_scopes",
+        sa.column("batch_id", sa.Uuid),
+        sa.column("site_id", sa.Uuid),
+        sa.column("domain", sa.String),
+    )
+    engine = sa.create_engine(url)
+    try:
+        with engine.connect() as connection:
+            scope = connection.execute(
+                sa.select(legacy_scopes).where(
+                    legacy_scopes.c.batch_id == legacy_batch_id
+                )
+            ).mappings().one()
+            assert scope["site_id"] == legacy_site_id
+            assert scope["domain"] == "equipment"
+    finally:
+        engine.dispose()

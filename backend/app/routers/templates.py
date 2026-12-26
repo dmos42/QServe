@@ -105,6 +105,7 @@ def create_template(
         new_value=template_payload(template),
         request_id=context.request_id,
         site_id=template.site_id,
+        domain=template.domain,
     )
     db.commit()
     return template_payload(template)
@@ -175,6 +176,7 @@ def create_template_version(
         reason="New controlled version",
         request_id=context.request_id,
         site_id=template.site_id,
+        domain=template.domain,
     )
     db.commit()
     return template_payload(template)
@@ -237,6 +239,7 @@ def change_template_status(
         reason=payload.reason,
         request_id=context.request_id,
         site_id=template.site_id,
+        domain=template.domain,
     )
     db.commit()
     result = template_payload(template)

@@ -37,3 +37,20 @@ def test_backup_verify_and_retention_cli(
     assert env.db.scalars(select(AuthSession).where(AuthSession.device_id == "cli-backup")).first() is None
     valid, _ = verify_audit_chain(env.db)
     assert valid
+
+
+def test_evaluate_alerts_cli_uses_audited_service(
+    env: Environment,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert main(["evaluate-alerts", "--days", "30"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["requalification"] == 0
+    assert result["calibration"] == 0
+    assert result["notifications_created"] == 0
+    valid, _ = verify_audit_chain(env.db)
+    assert valid
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
+    with pytest.raises(RuntimeError, match="forbidden during maintenance"):
+        main(["evaluate-alerts"])

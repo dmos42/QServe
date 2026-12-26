@@ -110,6 +110,7 @@ def assert_instruments_valid(db: Session, protocol: Protocol) -> None:
         new_value={"instruments": expired},
         request_id="",
         site_id=protocol.site_id,
+        domain=protocol.domain,
         details={"policy": "warning"},
     )
 
@@ -237,6 +238,7 @@ def create_protocol(
         new_value=protocol_payload(protocol),
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return protocol_payload(protocol)
@@ -337,6 +339,7 @@ def change_protocol_status(
         reason=payload.reason,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     result = protocol_payload(protocol)
@@ -445,6 +448,7 @@ def create_offline_package(
         request_id=context.request_id,
         device_id=device_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return {

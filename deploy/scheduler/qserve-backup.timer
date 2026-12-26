@@ -1,0 +1,10 @@
+[Unit]
+Description=Approved QServe offline backup window
+
+[Timer]
+OnCalendar=Sun *-*-* 02:00:00
+Persistent=true
+Unit=qserve-backup.service
+
+[Install]
+WantedBy=timers.target

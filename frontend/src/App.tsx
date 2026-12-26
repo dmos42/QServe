@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent } from 'react';
-import type { Asset, AuditEvent, ConclusionProposal, JsonValue, LocalResult, Protocol, ProtocolStep, Report, SignedPackage, Site, SyncEvent, SyncReceipt, Template, WorkflowDefinition } from './types';
+import type { Asset, ConclusionProposal, JsonValue, LocalResult, Protocol, ProtocolStep, Report, SignedPackage, Site, SyncEvent, SyncReceipt, Template, WorkflowDefinition } from './types';
 import { OfflineError, apiRequest, downloadRequest, protocolsRequest } from './lib/api';
 import { evaluateAcceptance } from './lib/acceptance';
 import { QServeDatabase, type OutboxRecord } from './lib/db';
@@ -9,6 +9,7 @@ import { displayDate, errorMessage, hasPermission, saveBlob } from './lib/ui';
 import { PAGE_SIZE, appendUnique, pagedPath } from './lib/pagination';
 import { translate, type CopyKey, type Language } from './i18n';
 
+const AuditPanel = lazy(() => import('./components/AuditPanel'));
 const OperationsPanel = lazy(() => import('./components/OperationsPanel'));
 const WorkflowPanel = lazy(() => import('./components/WorkflowPanel'));
 const MfaPanel = lazy(() => import('./components/MfaPanel'));
@@ -148,8 +149,6 @@ export default function App() {
   const [reports, setReports] = useState<Report[]>([]);
   const [reportId, setReportId] = useState('');
   const [signaturePassword, setSignaturePassword] = useState('');
-  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
-  const [auditVerification, setAuditVerification] = useState('');
 
   const t = (key: CopyKey): string => translate(language, key);
 
@@ -397,8 +396,6 @@ export default function App() {
       setReports([]);
       setReportId('');
       setSignaturePassword('');
-      setAuditEvents([]);
-      setAuditVerification('');
       setAttachmentCount(0);
       setProtocols([]);
       setProtocolOffset(0);
@@ -669,28 +666,6 @@ export default function App() {
     });
   }
 
-  async function loadAudit(): Promise<void> {
-    await perform(async () => {
-      const events = await session.authorized((token) => apiRequest<AuditEvent[]>(session.baseUrl, '/api/audit?limit=100', token));
-      setAuditEvents(events);
-    });
-  }
-
-  async function verifyAudit(): Promise<void> {
-    await perform(async () => {
-      const result = await session.authorized((token) => apiRequest<{ valid: boolean; events: number }>(session.baseUrl, '/api/audit/verify', token));
-      setAuditVerification(`${t('auditValid')}: ${result.valid} (${result.events})`);
-    });
-  }
-
-  async function exportAudit(): Promise<void> {
-    if (!selected) return;
-    await perform(async () => {
-      const blob = await session.authorized((token) => downloadRequest(session.baseUrl, `/api/audit/export?entity_type=protocol&entity_id=${encodeURIComponent(selected.payload.protocol.id)}`, token));
-      saveBlob(blob, `qserve-audit-${selected.payload.protocol.id}.csv`);
-    });
-  }
-
   const protocolRows = useMemo(() => {
     const source = online ? protocols : packages.map((item) => item.payload.protocol);
     const query = search.trim().toLowerCase();
@@ -804,7 +779,7 @@ export default function App() {
       {tab === 'operations' && <Suspense fallback={<p className="muted">Loading…</p>}><OperationsPanel session={session} online={online} language={language} protocolId={selected?.payload.protocol.id ?? null} /></Suspense>}
       {tab === 'workflows' && <Suspense fallback={<p className="muted">Loading…</p>}><WorkflowPanel session={session} online={online} language={language} protocolId={selected?.payload.protocol.id ?? null} /></Suspense>}
       {tab === 'sync' && <section><div className="section-heading"><h1>{t('sync')}</h1><button onClick={() => void sync()} disabled={!online || conflicts.length > 0}>{t('syncNow')}</button></div><p className="muted">{pendingCount} {t('pending')} · {t('device')} {session.deviceId}</p><div className="panel"><h2>{t('conflicts')}</h2>{conflicts.length === 0 ? <p>—</p> : conflicts.map((record) => <div className="conflict" key={record.event.id}><strong>{record.event.entity_type}</strong><code>{record.event.id}</code><p className="muted">{t('version')} de base: {record.event.base_version}</p><div className="form-grid"><label>{t('currentVersion')}<input type="number" min="0" value={conflictVersions[record.event.id] ?? ''} onChange={(event) => setConflictVersions((current) => ({ ...current, [record.event.id]: event.target.value }))} /></label><label>{t('reason')}<input value={conflictReasons[record.event.id] ?? ''} onChange={(event) => setConflictReasons((current) => ({ ...current, [record.event.id]: event.target.value }))} /></label></div><div className="button-row"><button onClick={() => void resolve(record.event.id)}>{t('resolve')}</button><button className="secondary" onClick={() => void cancel(record.event.id)}>{t('cancel')}</button></div></div>)}</div><div className="panel"><h2>{t('event')}</h2>{outbox.length === 0 ? <p>—</p> : <ul>{outbox.map((record) => <li key={record.event.id}><span className={`badge ${record.status === 'conflict' ? 'danger' : 'warning'}`}>{record.status}</span> {record.event.entity_type} · {record.event.entity_id} · v{record.event.base_version}</li>)}</ul>}</div><div className="panel"><h2>{t('lastSync')}</h2>{receipts.length === 0 ? <p>{t('noReceipt')}</p> : receipts.map((receipt) => <div key={receipt.batch_id} className="receipt"><strong>{receipt.status}</strong><span>{displayDate(receipt.server_time, language)}</span><code>{receipt.batch_id}</code><span>{receipt.accepted_event_ids.length} ✓</span></div>)}</div></section>}
-      {tab === 'admin' && <section><div className="section-heading"><h1>{t('administration')}</h1><div className="button-row">{hasPermission(user, 'audit.read') && <button className="secondary" onClick={() => void loadAudit()} disabled={!online}>{t('audit')}</button>}{hasPermission(user, 'quality.audit.verify') && <button className="secondary" onClick={() => void verifyAudit()} disabled={!online}>{t('verifyAudit')}</button>}{hasPermission(user, 'audit.read') && <button className="secondary" onClick={() => void exportAudit()} disabled={!online || !selected}>{t('exportAudit')}</button>}</div></div>{auditVerification && <p className="success">{auditVerification}</p>}<div className="panel"><h2>{t('audit')}</h2>{auditEvents.length === 0 ? <p>—</p> : <div className="table-scroll"><table><thead><tr><th>Date</th><th>Action</th><th>Entity</th><th>User</th><th>Hash</th></tr></thead><tbody>{auditEvents.map((event) => <tr key={event.id}><td>{displayDate(event.occurred_at, language)}</td><td>{event.action}</td><td>{event.entity_type}/{event.entity_id}</td><td>{event.user_id}</td><td><code>{event.hash.slice(0, 12)}…</code></td></tr>)}</tbody></table></div>}</div><Suspense fallback={<p className="muted">Loading…</p>}><MfaPanel session={session} online={online} language={language} onVaultInvalidated={() => void logout()} /></Suspense></section>}
+      {tab === 'admin' && <><Suspense fallback={<p className="muted">Loading…</p>}><AuditPanel session={session} online={online} language={language} protocolId={selected?.payload.protocol.id ?? null} /></Suspense><Suspense fallback={<p className="muted">Loading…</p>}><MfaPanel session={session} online={online} language={language} onVaultInvalidated={() => void logout()} /></Suspense></>}
     </main>
     {scanOpen && <Suspense fallback={<p className="muted">Loading…</p>}><Scanner opener={scannerOpener.current} hint={t('scanHint')} errorLabel={t('cameraError')} closeLabel={t('close')} onClose={() => setScanOpen(false)} onScan={(value) => { if (scanStep) setValues((current) => ({ ...current, [scanStep]: value })); else setSearch(value); }} /></Suspense>}
   </div>;

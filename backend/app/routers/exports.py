@@ -69,6 +69,7 @@ def export_response(kind: str, format: str, headers: list[str], rows: list[list[
 @router.get("/assets")
 def export_assets(
     site_id: UUID,
+    domain: str | None = Query(default=None, max_length=80),
     format: str = Query(pattern="^(csv|xlsx)$"),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
@@ -83,6 +84,7 @@ def export_assets(
                 Asset.site_id == site_id,
                 Asset.deleted_at.is_(None),
                 permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
+                *requested_scope(site_id, domain, Asset.site_id, Asset.domain),
             )
             .order_by(Asset.code, Asset.id)
             .limit(500)
@@ -127,6 +129,7 @@ def export_assets(
         new_value={"format": format, "count": len(rows)},
         request_id=context.request_id,
         site_id=site_id,
+        domain=domain,
     )
     db.commit()
     return export_response(
@@ -214,6 +217,7 @@ def export_protocols(
         new_value={"format": format, "count": len(rows)},
         request_id=context.request_id,
         site_id=site_id,
+        domain=domain,
     )
     db.commit()
     return export_response(
@@ -274,6 +278,7 @@ def export_requalification(
         new_value={"format": format, "count": len(rows)},
         request_id=context.request_id,
         site_id=site_id,
+        domain=domain,
     )
     db.commit()
     return export_response(

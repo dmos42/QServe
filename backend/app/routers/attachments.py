@@ -131,6 +131,7 @@ async def upload_attachment(
             request_id=context.request_id,
             device_id=context.session.device_id,
             site_id=protocol.site_id,
+            domain=protocol.domain,
         )
         db.commit()
         return attachment_payload(item)
@@ -177,6 +178,7 @@ def download_attachment(
             context.user.id,
             request_id=context.request_id,
             site_id=protocol.site_id,
+            domain=protocol.domain,
         )
         db.commit()
         raise HTTPException(status_code=409, detail="Attachment integrity failure")
@@ -188,6 +190,7 @@ def download_attachment(
         context.user.id,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return FileResponse(

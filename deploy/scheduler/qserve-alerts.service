@@ -1,0 +1,13 @@
+[Unit]
+Description=QServe qualification and calibration alert evaluation
+Conflicts=qserve-backup.service
+
+[Service]
+Type=oneshot
+Environment=QSERVE_DEPLOY_DIR=/opt/qserve/deploy
+Environment=QSERVE_ALERT_SCHEDULER_APPROVED=YES
+Environment=QSERVE_ALERT_DAYS=30
+ExecStart=/opt/qserve/deploy/scheduler/evaluate-alerts.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true

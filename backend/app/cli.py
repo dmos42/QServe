@@ -17,6 +17,7 @@ from app.dependencies import AuthContext, user_has_permission
 from app.models import AuthSession, BackupRecord, User, UserRole, utcnow
 from app.security import token_digest, user_can_authenticate
 from app.services.backup import create_backup, file_sha256, verify_archive
+from app.services.requalification import evaluate_alerts
 
 
 def cli_context(db: Session, username: str, permission: str) -> AuthContext:
@@ -117,10 +118,31 @@ def prune_command(db: Session, days: int) -> None:
     print(json.dumps({"pruned": len(items), "retain_days": days}))
 
 
+def evaluate_alerts_command(
+    db: Session, site_id: UUID | None, domain: str | None, days: int | None
+) -> None:
+    if domain is not None and not 1 <= len(domain) <= 80:
+        raise ValueError("Domain must contain between 1 and 80 characters")
+    if get_settings().maintenance_mode:
+        raise RuntimeError("Alert evaluation is forbidden during maintenance")
+    context = cli_context(
+        db, get_settings().bootstrap_admin_username, "notification.create"
+    )
+    result = evaluate_alerts(db, context, site_id, domain, days)
+    print(json.dumps(result))
+
+
 def positive_days(value: str) -> int:
     parsed = int(value)
     if parsed < 1:
         raise argparse.ArgumentTypeError("must be positive")
+    return parsed
+
+
+def alert_days(value: str) -> int:
+    parsed = int(value)
+    if not 0 <= parsed <= 3650:
+        raise argparse.ArgumentTypeError("must be between 0 and 3650")
     return parsed
 
 
@@ -133,6 +155,10 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--id", type=UUID, required=True)
     prune = subcommands.add_parser("prune")
     prune.add_argument("--days", type=positive_days, required=True)
+    alerts = subcommands.add_parser("evaluate-alerts")
+    alerts.add_argument("--site-id", type=UUID)
+    alerts.add_argument("--domain")
+    alerts.add_argument("--days", type=alert_days)
     return parser
 
 
@@ -143,8 +169,10 @@ def main(argv: list[str] | None = None) -> int:
             backup_command(db, args.kind)
         elif args.command == "verify":
             verify_command(db, args.id)
-        else:
+        elif args.command == "prune":
             prune_command(db, args.days)
+        else:
+            evaluate_alerts_command(db, args.site_id, args.domain, args.days)
     return 0
 
 

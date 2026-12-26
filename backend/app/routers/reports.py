@@ -102,6 +102,7 @@ def download_report(
         context.user.id,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return FileResponse(
@@ -131,6 +132,7 @@ def download_dossier(
         context.user.id,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
         details={"user": context.user.username},
     )
     db.commit()

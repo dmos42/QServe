@@ -157,6 +157,7 @@ async def create_raw_data(
             request_id=context.request_id,
             device_id=context.session.device_id,
             site_id=protocol.site_id,
+            domain=protocol.domain,
         )
         db.commit()
         return raw_payload(item)
@@ -171,6 +172,7 @@ async def create_raw_data(
             new_value={"error": str(exc), "source_sha256": source_sha256},
             request_id=context.request_id,
             site_id=protocol.site_id,
+            domain=protocol.domain,
         )
         db.commit()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -198,6 +200,7 @@ def get_raw_data(
         context.user.id,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return raw_payload(item)
@@ -238,6 +241,7 @@ def get_raw_records(
         new_value={"offset": offset, "limit": limit},
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return {
@@ -274,6 +278,7 @@ def get_raw_source(
         context.user.id,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return FileResponse(

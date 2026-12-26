@@ -142,6 +142,7 @@ def create_asset(
         new_value=asset_payload(asset),
         request_id=context.request_id,
         site_id=asset.site_id,
+        domain=asset.domain,
     )
     db.commit()
     return asset_payload(asset)
@@ -218,6 +219,7 @@ def update_asset(
         reason=payload.change_reason,
         request_id=context.request_id,
         site_id=asset.site_id,
+        domain=asset.domain,
     )
     db.commit()
     return asset_payload(asset)
@@ -249,6 +251,7 @@ def logical_delete_asset(
         reason=reason,
         request_id=context.request_id,
         site_id=asset.site_id,
+        domain=asset.domain,
     )
     db.commit()
     return asset_payload(asset)

@@ -26,6 +26,12 @@ from app.config import Settings, get_settings
 from app.db import Base, engine
 from app.dependencies import AuthContext
 from app.models import BackupRecord, utcnow
+from app.services.backup_crypto import (
+    decrypt_backup,
+    encrypt_backup,
+    encryption_metadata,
+    is_encrypted_backup,
+)
 from app.services.signing import get_signing_service
 
 STORAGE_DIRECTORIES = ("attachments", "imports", "reports", "raw-data")
@@ -53,6 +59,7 @@ EXPORT_TABLES = (
     "device_chains",
     "reports",
     "import_batches",
+    "import_batch_scopes",
     "notifications",
     "backup_records",
 )
@@ -271,18 +278,20 @@ def create_backup(db: Session, context: AuthContext, kind: str = "backup") -> Ba
             for path in sorted(temporary.rglob("*")):
                 if path.is_file() and path != archive:
                     output.write(path, path.relative_to(temporary).as_posix())
-        sha256 = file_sha256(archive)
-        destination = settings.storage_path / "backups" / sha256[:2] / f"{sha256}.zip"
+        encrypted = temporary / "qserve.qserve"
+        encryption = encrypt_backup(archive, encrypted, settings)
+        sha256 = file_sha256(encrypted)
+        destination = settings.storage_path / "backups" / sha256[:2] / f"{sha256}.qserve"
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
             if file_sha256(destination) != sha256:
                 raise RuntimeError("Existing backup integrity failure")
         else:
-            os.replace(archive, destination)
+            os.replace(encrypted, destination)
             fsync_directory(destination.parent)
         item = BackupRecord(
             kind=kind,
-            filename=f"qserve-{kind}-{utcnow().strftime('%Y%m%dT%H%M%SZ')}.zip",
+            filename=f"qserve-{kind}-{utcnow().strftime('%Y%m%dT%H%M%SZ')}.qserve",
             sha256=sha256,
             storage_uri=str(destination),
             size_bytes=destination.stat().st_size,
@@ -290,6 +299,7 @@ def create_backup(db: Session, context: AuthContext, kind: str = "backup") -> Ba
             details={
                 "manifest": manifest,
                 "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+                "encryption": encryption,
             },
             created_by=context.user.id,
         )
@@ -315,7 +325,7 @@ def safe_archive_name(name: str) -> PurePosixPath:
     return path
 
 
-def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict[str, Any]:
+def verify_zip_archive(archive: Path, destination: Path, settings: Settings) -> dict[str, Any]:
     destination.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as source:
         infos = source.infolist()
@@ -420,6 +430,22 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
                 output.flush()
                 os.fsync(output.fileno())
     return manifest
+
+
+def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict[str, Any]:
+    destination.mkdir(parents=True, exist_ok=True)
+    if not is_encrypted_backup(archive):
+        if not settings.allow_legacy_plaintext_restore:
+            raise ValueError("Legacy plaintext backups are forbidden")
+        return verify_zip_archive(archive, destination, settings)
+    with tempfile.TemporaryDirectory(
+        prefix="qserve-decrypt-", dir=destination.parent
+    ) as temporary_name:
+        plaintext = Path(temporary_name) / "backup.zip"
+        header = decrypt_backup(archive, plaintext, settings)
+        manifest = verify_zip_archive(plaintext, destination, settings)
+        manifest["encryption"] = encryption_metadata(header)
+        return manifest
 
 
 def restore_storage(settings: Settings, content: Path, manifest: dict[str, Any]) -> None:

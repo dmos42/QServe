@@ -457,6 +457,7 @@ def create_report(
         new_value=report_payload(report),
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     return report
 
@@ -527,6 +528,7 @@ def approve_and_finalize_report(
         new_value=report_payload(report),
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     return signature
 

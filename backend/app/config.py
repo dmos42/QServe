@@ -1,3 +1,5 @@
+import base64
+import binascii
 from functools import lru_cache
 from pathlib import Path
 
@@ -43,6 +45,11 @@ class Settings(BaseSettings):
     signing_private_key_file: Path | None = None
     signing_previous_keys: list[str] = []
     signing_previous_key_files: list[Path] = []
+    backup_encryption_key: SecretStr | None = None
+    backup_encryption_key_file: Path | None = None
+    backup_encryption_previous_keys: list[SecretStr] = []
+    backup_encryption_previous_key_files: list[Path] = []
+    allow_legacy_plaintext_restore: bool = False
     mfa_encryption_key: SecretStr | None = None
     mfa_encryption_key_file: Path | None = None
     mfa_issuer: str = "QServe"
@@ -65,6 +72,33 @@ class Settings(BaseSettings):
         if self.signing_private_key is not None:
             return self.signing_private_key.get_secret_value().encode()
         return None
+
+    @staticmethod
+    def _backup_key_bytes(value: bytes) -> bytes:
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError):
+            decoded = b""
+        if len(decoded) == 32:
+            return decoded
+        if len(value) == 32:
+            return value
+        raise ValueError(
+            "Backup encryption keys must be 32 bytes or base64-encoded 32 bytes"
+        )
+
+    def backup_encryption_keys(self) -> list[bytes]:
+        values: list[bytes] = []
+        if self.backup_encryption_key_file is not None:
+            values.append(self.backup_encryption_key_file.read_bytes().strip())
+        elif self.backup_encryption_key is not None:
+            values.append(self.backup_encryption_key.get_secret_value().encode())
+        values.extend(path.read_bytes().strip() for path in self.backup_encryption_previous_key_files)
+        values.extend(
+            key.get_secret_value().encode()
+            for key in self.backup_encryption_previous_keys
+        )
+        return [self._backup_key_bytes(value) for value in values]
 
 
 @lru_cache

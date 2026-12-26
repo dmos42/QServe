@@ -42,8 +42,20 @@ def record_audit(
     request_id: str | None = None,
     device_id: str | None = None,
     site_id: UUID | None = None,
+    domain: str | None = None,
     details: dict[str, Any] | None = None,
 ) -> AuditEvent:
+    if domain is None:
+        for value in (new_value, old_value):
+            candidate = value.get("domain") if isinstance(value, dict) else None
+            if isinstance(candidate, str) and candidate:
+                domain = candidate
+                break
+    audit_details = dict(details or {})
+    if domain is not None:
+        if not domain or len(domain) > 80:
+            raise ValueError("Invalid audit domain")
+        audit_details["domain"] = domain
     chain = db.scalar(
         select(AuditChain)
         .where(AuditChain.id == 1)
@@ -67,7 +79,7 @@ def record_audit(
         reason=reason,
         request_id=request_id,
         device_id=device_id,
-        details=details or {},
+        details=audit_details,
         previous_hash=chain.last_hash,
         hash=ZERO_HASH,
     )

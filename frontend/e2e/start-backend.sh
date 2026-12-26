@@ -8,6 +8,7 @@ export QSERVE_DATABASE_URL="sqlite:///$E2E_TMP/e2e.db"
 export QSERVE_STORAGE_PATH="$E2E_TMP/storage"
 export QSERVE_AUTO_CREATE_TABLES=true
 export QSERVE_SIGNING_PRIVATE_KEY=$($PYTHON_BIN -c 'import base64; print(base64.b64encode(bytes(range(32))).decode())')
+export QSERVE_BACKUP_ENCRYPTION_KEY=$($PYTHON_BIN -c 'import base64; print(base64.b64encode(bytes(range(32, 64))).decode())')
 export QSERVE_E2E_PASSWORD=${QSERVE_E2E_PASSWORD:-E2E-StrongPassword123!}
 export QSERVE_PUBLIC_BASE_URL=http://127.0.0.1:8000
 export QSERVE_CORS_ORIGINS='["http://127.0.0.1:4173","http://localhost:4173"]'

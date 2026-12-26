@@ -226,6 +226,7 @@ def create_tasks_for_stage(
                 new_value=task_payload(task),
                 request_id=context.request_id,
                 site_id=protocol.site_id,
+                domain=protocol.domain,
             )
             due = task.due_at.isoformat() if task.due_at else "—"
             create_notification(

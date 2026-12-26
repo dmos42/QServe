@@ -81,7 +81,12 @@ def download_backup(
         db, "backup.consulted", "backup", item.id, context.user.id, request_id=context.request_id
     )
     db.commit()
-    return FileResponse(path, media_type="application/zip", filename=item.filename)
+    media_type = (
+        "application/octet-stream"
+        if item.filename.endswith(".qserve")
+        else "application/zip"
+    )
+    return FileResponse(path, media_type=media_type, filename=item.filename)
 
 
 @router.post("/restore", status_code=201)

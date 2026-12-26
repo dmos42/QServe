@@ -21,7 +21,7 @@ import app.services.notifications as notification_service
 import app.services.reports as report_service
 import app.services.signatures as signature_service
 import app.services.workflow_tasks as workflow_task_service
-from app.audit import ZERO_HASH
+from app.audit import ZERO_HASH, record_audit
 from app.canonical import chain_hash, hash_value
 from app.config import get_settings
 from app.dependencies import AuthContext
@@ -33,6 +33,7 @@ from app.models import (
     Deviation,
     DeviationStatus,
     DocumentTemplate,
+    ImportBatch,
     Notification,
     Protocol,
     ProtocolStatus,
@@ -46,8 +47,11 @@ from app.models import (
     WorkflowTask,
     utcnow,
 )
+from app.routers.imports import import_page
 from app.routers.operations import dashboard_data
 from app.schemas import TaskComplete
+from app.services.audit_log import audit_page
+from app.services.import_scopes import sync_batch_scopes
 from app.services.rate_limit import atomic_bucket_count, window_start
 from app.services.requalification import iter_due_assets
 from app.services.search import search_records
@@ -102,7 +106,7 @@ def postgresql() -> Iterator[Engine]:
 def test_postgresql_migrations_and_immutable_audit(postgresql: Engine) -> None:
     with postgresql.connect() as connection:
         revision = connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
-        assert revision == "0012_alert_thresholds"
+        assert revision == "0013_import_reconciliation"
         event_id = connection.execute(
             insert(AuditEvent)
             .values(
@@ -612,6 +616,134 @@ def test_postgresql_concurrent_task_completion_has_one_winner(
         assert task is not None
         assert task.status == "completed"
         assert task.version == 2
+
+
+def test_postgresql_audit_domain_keyset(postgresql: Engine) -> None:
+    prefix = uuid4().hex[:10]
+    with Session(postgresql) as db:
+        owner_id, _ = create_identity(db, prefix)
+        owner = db.get(User, UUID(owner_id))
+        assert owner is not None
+        site = Site(code=f"{prefix}-audit", name="Audit site")
+        role = Role(name=f"{prefix}-audit-role", permissions=["audit.read"])
+        user = User(
+            username=f"{prefix}-auditor",
+            display_name="Scoped auditor",
+            password_hash=uuid4().hex,
+            language="en",
+        )
+        db.add_all([site, role, user])
+        db.flush()
+        db.add(
+            UserRole(
+                user_id=user.id,
+                role_id=role.id,
+                site_id=site.id,
+                domain="equipment",
+            )
+        )
+        for index in range(205):
+            record_audit(
+                db,
+                "protocol.status_changed",
+                "protocol",
+                f"{prefix}-visible-{index:04d}",
+                owner.id,
+                site_id=site.id,
+                domain="equipment",
+            )
+        for index in range(5):
+            record_audit(
+                db,
+                "protocol.status_changed",
+                "protocol",
+                f"{prefix}-hidden-{index:04d}",
+                owner.id,
+                site_id=site.id,
+                domain="other",
+            )
+        db.commit()
+        context = auth_context(db, str(user.id))
+        ids: list[int] = []
+        after: int | None = None
+        while True:
+            payload = audit_page(
+                db,
+                context,
+                site.id,
+                None,
+                None,
+                None,
+                None,
+                False,
+                after,
+                100,
+            )
+            ids.extend(item["id"] for item in payload["events"])
+            if not payload["has_more"]:
+                break
+            after = int(payload["next_after"])
+        assert len(ids) == 205
+        assert len(set(ids)) == 205
+        assert ids == sorted(ids, reverse=True)
+
+
+def test_postgresql_import_visibility_requires_every_scope(
+    postgresql: Engine,
+) -> None:
+    prefix = uuid4().hex[:10]
+    with Session(postgresql) as db:
+        owner_id, _ = create_identity(db, prefix)
+        owner = db.get(User, UUID(owner_id))
+        assert owner is not None
+        allowed_site = Site(code=f"{prefix}-allowed", name="Allowed site")
+        other_site = Site(code=f"{prefix}-other", name="Other site")
+        role = Role(name=f"{prefix}-import-role", permissions=["import.read"])
+        user = User(
+            username=f"{prefix}-import-reader",
+            display_name="Import reader",
+            password_hash=uuid4().hex,
+            language="en",
+        )
+        db.add_all([allowed_site, other_site, role, user])
+        db.flush()
+        db.add(
+            UserRole(
+                user_id=user.id,
+                role_id=role.id,
+                site_id=allowed_site.id,
+                domain="equipment",
+            )
+        )
+        scope_sets = [
+            [{"site_id": str(allowed_site.id), "domain": "equipment"}],
+            [
+                {"site_id": str(allowed_site.id), "domain": "equipment"},
+                {"site_id": str(other_site.id), "domain": "equipment"},
+            ],
+            [{"site_id": str(allowed_site.id), "domain": "utilities"}],
+            [{"site_id": str(allowed_site.id), "domain": None}],
+        ]
+        batches: list[ImportBatch] = []
+        for index, scopes in enumerate(scope_sets):
+            batch = ImportBatch(
+                original_name=f"{prefix}-{index}.xlsx",
+                sha256=f"{index:064x}",
+                storage_uri=f"memory://{prefix}-{index}",
+                kind="assets",
+                status="completed",
+                report={"scopes": scopes},
+                created_by=owner.id,
+            )
+            db.add(batch)
+            batches.append(batch)
+        db.flush()
+        for batch, scopes in zip(batches, scope_sets, strict=True):
+            sync_batch_scopes(db, batch.id, scopes)
+        db.commit()
+
+        payload = import_page(db, auth_context(db, str(user.id)), None, 100)
+        assert [item["id"] for item in payload["items"]] == [str(batches[0].id)]
 
 
 def test_postgresql_search_keyset_and_json_cast(postgresql: Engine) -> None:

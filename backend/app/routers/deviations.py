@@ -137,6 +137,7 @@ def review_deviation(
         reason=payload.reason,
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     result = deviation_payload(deviation)

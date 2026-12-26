@@ -6,9 +6,11 @@ from uuid import UUID
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from app.dependencies import AuthContext
+from app.audit import record_audit
+from app.dependencies import AuthContext, authorize, authorize_any
 from app.models import DEFAULT_ALERT_THRESHOLDS, Asset, utcnow
 from app.security import as_utc
+from app.services.notifications import notify_requalification_batch
 from app.services.scopes import permission_scope, requested_scope
 
 DUE_COLUMNS = {
@@ -78,3 +80,49 @@ def current_alert_threshold(
     if maximum_days is not None and threshold > maximum_days:
         return None
     return threshold
+
+
+def evaluate_alerts(
+    db: Session,
+    context: AuthContext,
+    site_id: UUID | None = None,
+    domain: str | None = None,
+    days: int | None = None,
+) -> dict[str, Any]:
+    authorize_any(context, "notification.create")
+    if site_id is not None:
+        authorize(context, "notification.create", site_id, domain)
+    now = utcnow()
+    counts = {"requalification": 0, "calibration": 0}
+    stages: dict[str, int] = {}
+
+    def entries() -> Iterator[tuple[Asset, str, datetime, int]]:
+        for asset, kind, due in iter_due_assets(db, context, site_id, domain, days):
+            threshold = current_alert_threshold(asset.alert_thresholds, due, now, days)
+            if threshold is None:
+                continue
+            counts[kind] += 1
+            stage = "OVERDUE" if threshold == 0 else f"J{threshold}"
+            key = f"{kind}:{stage}"
+            stages[key] = stages.get(key, 0) + 1
+            yield asset, kind, due, threshold
+
+    created = len(notify_requalification_batch(db, entries()))
+    result = {
+        **counts,
+        "notifications_created": created,
+        "stages": dict(sorted(stages.items())),
+    }
+    record_audit(
+        db,
+        "requalification.evaluated",
+        "asset",
+        "all",
+        context.user.id,
+        new_value=result,
+        request_id=context.request_id,
+        site_id=site_id,
+        domain=domain,
+    )
+    db.commit()
+    return result

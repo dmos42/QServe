@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Asset, BackupRecord
 from app.services import backup as backup_service
+from app.services.backup_crypto import decrypt_backup, encrypt_backup
 from app.services.signing import get_signing_service
 from tests.conftest import Environment, create_asset, create_running_protocol
 
@@ -29,9 +31,29 @@ def restore(env: Environment, content: bytes, sha256: str):
             "confirmation": "RESTORE",
             "reason": "Qualified disaster recovery test",
         },
-        files={"file": ("backup.zip", content, "application/zip")},
+        files={"file": ("backup.qserve", content, "application/octet-stream")},
         headers=env.headers("admin"),
     )
+
+
+def decrypt_content(content: bytes) -> bytes:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        encrypted = root / "backup.qserve"
+        plaintext = root / "backup.zip"
+        encrypted.write_bytes(content)
+        decrypt_backup(encrypted, plaintext, get_settings())
+        return plaintext.read_bytes()
+
+
+def encrypt_content(content: bytes) -> bytes:
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        plaintext = root / "backup.zip"
+        encrypted = root / "backup.qserve"
+        plaintext.write_bytes(content)
+        encrypt_backup(plaintext, encrypted, get_settings())
+        return encrypted.read_bytes()
 
 
 def test_backup_requires_maintenance_and_blocks_other_writes(
@@ -61,7 +83,10 @@ def test_signed_backup_and_end_of_life_archive(
     payload = created.json()
     content = download(env, payload["id"])
     assert hashlib.sha256(content).hexdigest() == payload["sha256"]
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+    assert content.startswith(b"QSRVENC1")
+    assert payload["details"]["encryption"]["format"] == "qserve-encrypted-backup-1"
+    assert payload["filename"].endswith(".qserve")
+    with zipfile.ZipFile(io.BytesIO(decrypt_content(content))) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         assert get_signing_service().verify_value(
             manifest, archive.read("manifest.signature").decode()
@@ -71,7 +96,8 @@ def test_signed_backup_and_end_of_life_archive(
             assert hashlib.sha256(archive.read(name)).hexdigest() == metadata["sha256"]
     archive_response = env.client.post("/api/admin/archive", headers=env.headers("admin"))
     assert archive_response.status_code == 201, archive_response.text
-    with zipfile.ZipFile(io.BytesIO(download(env, archive_response.json()["id"]))) as archive:
+    archive_content = decrypt_content(download(env, archive_response.json()["id"]))
+    with zipfile.ZipFile(io.BytesIO(archive_content)) as archive:
         assert "export/protocols.json" in archive.namelist()
         users = archive.read("export/users.json")
         assert b"password_hash" not in users
@@ -92,7 +118,7 @@ def test_restore_rejects_manifest_tampering(
     monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     content = download(env, created.json()["id"])
-    source = zipfile.ZipFile(io.BytesIO(content))
+    source = zipfile.ZipFile(io.BytesIO(decrypt_content(content)))
     output = io.BytesIO()
     with source, zipfile.ZipFile(output, "w") as target:
         for info in source.infolist():
@@ -102,7 +128,7 @@ def test_restore_rejects_manifest_tampering(
                 manifest["kind"] = "archive"
                 data = json.dumps(manifest).encode()
             target.writestr(info, data)
-    tampered = output.getvalue()
+    tampered = encrypt_content(output.getvalue())
     monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     response = restore(env, tampered, hashlib.sha256(tampered).hexdigest())
     assert response.status_code == 422
@@ -204,13 +230,13 @@ def test_restore_rejects_files_missing_from_signed_manifest(
     monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     content = download(env, created.json()["id"])
-    source = zipfile.ZipFile(io.BytesIO(content))
+    source = zipfile.ZipFile(io.BytesIO(decrypt_content(content)))
     output = io.BytesIO()
     with source, zipfile.ZipFile(output, "w") as target:
         for info in source.infolist():
             target.writestr(info, source.read(info.filename))
         target.writestr("unexpected.txt", "not covered by the manifest")
-    tampered = output.getvalue()
+    tampered = encrypt_content(output.getvalue())
     monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     response = restore(env, tampered, hashlib.sha256(tampered).hexdigest())
     assert response.status_code == 422
@@ -222,6 +248,7 @@ def test_archive_expansion_limit_is_enforced_before_manifest_read(
     settings = get_settings()
     monkeypatch.setattr(settings, "max_backup_expanded_bytes", 1024 * 1024)
     monkeypatch.setattr(settings, "max_backup_expansion_ratio", 1.0)
+    monkeypatch.setattr(settings, "allow_legacy_plaintext_restore", True)
     archive = tmp_path / "expanded.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
         output.writestr("payload.bin", b"x" * (2 * 1024 * 1024))

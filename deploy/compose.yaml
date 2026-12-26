@@ -22,6 +22,7 @@ x-api-environment: &api-environment
   QSERVE_DOCS_ENABLED: "false"
   QSERVE_MAINTENANCE_MODE: ${QSERVE_MAINTENANCE_MODE:-false}
   QSERVE_SIGNING_PRIVATE_KEY_FILE: /run/secrets/signing_key
+  QSERVE_BACKUP_ENCRYPTION_KEY_FILE: /run/secrets/backup_encryption_key
   QSERVE_MFA_ENCRYPTION_KEY_FILE: /run/secrets/mfa_key
   QSERVE_BOOTSTRAP_ADMIN_USERNAME: ${QSERVE_BOOTSTRAP_ADMIN_USERNAME:-admin}
 
@@ -69,7 +70,7 @@ services:
     restart: unless-stopped
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${UVICORN_WORKERS:-2}", "--proxy-headers", "--forwarded-allow-ips", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"]
     environment: *api-environment
-    secrets: [signing_key, mfa_key]
+    secrets: [signing_key, backup_encryption_key, mfa_key]
     volumes:
       - qserve_storage:/var/lib/qserve
     networks:
@@ -156,6 +157,8 @@ networks:
 secrets:
   signing_key:
     file: ${QSERVE_SIGNING_KEY_FILE:?Set signing key file}
+  backup_encryption_key:
+    file: ${QSERVE_BACKUP_ENCRYPTION_KEY_FILE:?Set backup encryption key file}
   mfa_key:
     file: ${QSERVE_MFA_KEY_FILE:?Set MFA key file}
   bootstrap_password:

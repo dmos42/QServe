@@ -248,6 +248,7 @@ export interface AuditEvent {
   occurred_at: string;
   user_id: string | null;
   site_id: string | null;
+  domain?: string | null;
   entity_type: string;
   entity_id: string;
   action: string;
@@ -255,9 +256,16 @@ export interface AuditEvent {
   new_value: unknown;
   reason: string | null;
   device_id: string | null;
+  request_id?: string | null;
   details: unknown;
   previous_hash: string;
   hash: string;
+}
+
+export interface AuditPage {
+  events: AuditEvent[];
+  has_more: boolean;
+  next_after: string | null;
 }
 
 export interface EncryptedPayload {

@@ -284,6 +284,67 @@ test('asset alert thresholds are validated, versioned and persisted', async ({ p
   expect(assets.find((asset) => asset.code === 'E2E-EQ-001')?.alert_thresholds).toEqual([120, 60, 30]);
 });
 
+test('audit panel loads cursor pages, filters critical events and exports CSV', async ({ page }) => {
+  await uiLogin(page, 'admin');
+  const cursors: Array<string | null> = [];
+  const pageUrls: string[] = [];
+  const event = (id: number, action: string) => ({
+    id,
+    event_id: `event-${id}`,
+    occurred_at: '2026-01-01T00:00:00Z',
+    user_id: 'user-1',
+    site_id: 'site-1',
+    domain: 'equipment',
+    entity_type: 'protocol',
+    entity_id: `protocol-${id}`,
+    action,
+    old_value: null,
+    new_value: null,
+    reason: null,
+    device_id: null,
+    request_id: 'request-1',
+    details: { domain: 'equipment' },
+    previous_hash: '0'.repeat(64),
+    hash: id.toString().padStart(64, '0'),
+  });
+  await page.route('**/api/audit/page?*', async (route) => {
+    const url = new URL(route.request().url());
+    const after = url.searchParams.get('after');
+    cursors.push(after);
+    pageUrls.push(route.request().url());
+    const first = after === null;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        events: [event(first ? 2 : 1, first ? 'protocol.status_changed' : 'signature.created')],
+        has_more: first,
+        next_after: first ? '2' : null,
+      }),
+    });
+  });
+  let exportUrl = '';
+  await page.route('**/api/audit/export?*', async (route) => {
+    exportUrl = route.request().url();
+    await route.fulfill({ status: 200, contentType: 'text/csv', body: 'id\n1\n' });
+  });
+  await page.getByRole('button', { name: 'Administration', exact: true }).click();
+  await page.getByRole('button', { name: 'Audit trail', exact: true }).click();
+  await expect(page.locator('.panel table tbody tr')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Load 100 more events', exact: true }).click();
+  await expect(page.locator('.panel table tbody tr')).toHaveCount(2);
+  expect(cursors).toEqual([null, '2']);
+
+  await page.getByLabel('Critical events only', { exact: true }).check();
+  await page.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect.poll(() => pageUrls.at(-1) ? new URL(pageUrls.at(-1)!).searchParams.get('critical') : null).toBe('true');
+  const downloadPromise = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export critical events', exact: true }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe('qserve-audit-critical.csv');
+  expect(new URL(exportUrl).searchParams.get('critical')).toBe('true');
+});
+
 test('report conclusion proposal survives online status refresh', async ({ page }) => {
   await uiLogin(page, 'admin');
   await page.locator('.protocol-card').filter({ has: page.getByRole('heading', { name: 'E2E-IQOQ-001', exact: true }) }).getByRole('button', { name: 'Download', exact: true }).click();

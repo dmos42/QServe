@@ -1,12 +1,12 @@
-import io
 import json
-import zipfile
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
 from app.config import get_settings
 from app.models import RawDataSet
+from app.services.backup import verify_archive
 from tests.conftest import Environment, create_running_protocol
 
 
@@ -31,7 +31,7 @@ def upload(
 
 
 def test_csv_raw_data_is_normalized_linked_and_paginated(
-    env: Environment, monkeypatch: pytest.MonkeyPatch
+    env: Environment, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     protocol, _ = create_running_protocol(env)
     result = env.client.post(
@@ -73,8 +73,10 @@ def test_csv_raw_data_is_normalized_linked_and_paginated(
     content = env.client.get(
         f"/api/admin/backups/{backup.json()['id']}/content", headers=env.headers("admin")
     ).content
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        assert any(name.startswith("storage/raw-data/") for name in archive.namelist())
+    encrypted = tmp_path / "backup.qserve"
+    encrypted.write_bytes(content)
+    manifest = verify_archive(encrypted, tmp_path / "content", get_settings())
+    assert any(name.startswith("storage/raw-data/") for name in manifest["files"])
 
 
 def test_invalid_raw_data_is_rejected_without_partial_records(env: Environment) -> None:

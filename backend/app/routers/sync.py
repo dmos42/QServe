@@ -175,6 +175,7 @@ def apply_event(
             request_id=request_id,
             device_id=batch.device_id,
             site_id=protocol.site_id,
+            domain=protocol.domain,
         )
         return {"entity_type": "protocol", "server_id": str(protocol.id)}
     raise SyncFailure(422, "unsupported_event", "Unsupported event type")

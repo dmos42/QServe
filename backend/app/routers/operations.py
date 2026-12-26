@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -38,13 +37,9 @@ from app.routers.protocols import deviation_payload
 from app.schemas import asset_payload, protocol_payload, template_payload
 from app.security import as_utc
 from app.services.execution import result_payload
-from app.services.notifications import (
-    dispatch_pending,
-    notification_payload,
-    notify_requalification_batch,
-)
+from app.services.notifications import dispatch_pending, notification_payload
 from app.services.reports import report_payload
-from app.services.requalification import current_alert_threshold, iter_due_assets
+from app.services.requalification import evaluate_alerts
 from app.services.scopes import permission_scope, requested_scope
 from app.services.search import search_records
 from app.services.signatures import signature_payload
@@ -170,6 +165,7 @@ def inspection_protocol(
         new_value={"mode": "read_only"},
         request_id=context.request_id,
         site_id=protocol.site_id,
+        domain=protocol.domain,
     )
     db.commit()
     return snapshot
@@ -493,42 +489,7 @@ def evaluate_requalification(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
-    authorize_any(context, "notification.create")
-    if site_id is not None:
-        authorize(context, "notification.create", site_id, domain)
-    now = utcnow()
-    counts = {"requalification": 0, "calibration": 0}
-    stages: dict[str, int] = {}
-
-    def entries() -> Iterator[tuple[Asset, str, object, int]]:
-        for asset, kind, due in iter_due_assets(db, context, site_id, domain, days):
-            threshold = current_alert_threshold(asset.alert_thresholds, due, now, days)
-            if threshold is None:
-                continue
-            counts[kind] += 1
-            stage = "OVERDUE" if threshold == 0 else f"J{threshold}"
-            key = f"{kind}:{stage}"
-            stages[key] = stages.get(key, 0) + 1
-            yield asset, kind, due, threshold
-
-    created = len(notify_requalification_batch(db, entries()))
-    result = {
-        **counts,
-        "notifications_created": created,
-        "stages": dict(sorted(stages.items())),
-    }
-    record_audit(
-        db,
-        "requalification.evaluated",
-        "asset",
-        "all",
-        context.user.id,
-        new_value=result,
-        request_id=context.request_id,
-        site_id=site_id,
-    )
-    db.commit()
-    return result
+    return evaluate_alerts(db, context, site_id, domain, days)
 
 
 @router.get("/notifications")

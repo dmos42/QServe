@@ -25,6 +25,7 @@ from app.models import (
     WorkflowDefinition,
 )
 from app.services.acceptance import evaluate_acceptance
+from app.services.import_scopes import sync_batch_scopes
 from app.services.mfa import encrypt_secret, new_secret
 from app.services.signatures import verify_signature
 from app.services.spreadsheet import spreadsheet_cell
@@ -458,6 +459,9 @@ def test_import_list_finds_accessible_batch_beyond_unauthorized_page(env: Enviro
         created_at=now,
     )
     env.db.add_all([*batches, accessible])
+    env.db.flush()
+    for batch in [*batches, accessible]:
+        sync_batch_scopes(env.db, batch.id, batch.report["scopes"])
     env.db.commit()
 
     response = env.client.get("/api/imports", headers=env.headers("author"))
