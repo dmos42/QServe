@@ -42,7 +42,6 @@ def get_auth_context(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired")
     if not user_can_authenticate(session.user):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account unavailable")
-    session.last_used_at = utcnow()
     request.state.user_id = str(session.user.id)
     return AuthContext(session.user, session, getattr(request.state, "request_id", ""))
 

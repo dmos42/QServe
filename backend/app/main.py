@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
+from anyio import to_thread
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -10,7 +11,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from app.audit import ZERO_HASH
 from app.config import get_settings
-from app.db import Base, SessionLocal, engine
+from app.db import Base, SessionLocal, engine, validate_pool_capacity
 from app.models import AuditChain
 from app.routers import (
     admin,
@@ -37,6 +38,12 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    validate_pool_capacity(
+        settings.database_url,
+        settings.database_pool_size,
+        settings.database_max_overflow,
+        to_thread.current_default_thread_limiter().total_tokens,
+    )
     settings.storage_path.mkdir(parents=True, exist_ok=True)
     if settings.auto_create_tables:
         Base.metadata.create_all(engine)

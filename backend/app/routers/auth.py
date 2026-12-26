@@ -93,16 +93,24 @@ def login(
 
     settings = get_settings()
     username = payload.username.strip().lower()
+    user = db.scalar(select(User).where(User.username == username))
+    if user is not None and user.locked_until is not None and as_utc(user.locked_until) > utcnow():
+        raise HTTPException(status_code=423, detail="Account temporarily locked")
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    user_id = user.id
+    password_hash = user.password_hash
+    db.rollback()
+    valid = verify_password(password_hash, payload.password)
     user = db.scalar(
         select(User)
         .options(joinedload(User.roles).joinedload(UserRole.role))
-        .where(User.username == username)
+        .where(User.id == user_id)
     )
-    if user is not None and user.locked_until is not None and as_utc(user.locked_until) > utcnow():
-        raise HTTPException(status_code=423, detail="Account temporarily locked")
     valid = (
-        user is not None
-        and verify_password(user.password_hash, payload.password)
+        valid
+        and user is not None
+        and user.password_hash == password_hash
         and user_can_authenticate(user)
     )
     if valid and user is not None and user.mfa_enabled:

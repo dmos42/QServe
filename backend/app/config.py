@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +10,9 @@ class Settings(BaseSettings):
 
     environment: str = "development"
     database_url: str = "sqlite:///./qserve.db"
+    database_pool_size: int = Field(default=20, ge=1)
+    database_max_overflow: int = Field(default=20, ge=0)
+    database_pool_timeout_seconds: int = Field(default=30, ge=1)
     storage_path: Path = Path("./var/storage")
     public_base_url: str = "http://127.0.0.1:8000"
     cors_origins: list[str] = [
@@ -40,6 +43,7 @@ class Settings(BaseSettings):
     mfa_encryption_key: SecretStr | None = None
     mfa_encryption_key_file: Path | None = None
     mfa_issuer: str = "QServe"
+    bootstrap_admin_username: str = "admin"
     bootstrap_admin_password: SecretStr | None = None
     smtp_host: str | None = None
     smtp_port: int = 25

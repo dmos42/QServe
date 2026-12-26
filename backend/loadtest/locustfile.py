@@ -3,6 +3,7 @@ from itertools import count
 from threading import Lock
 
 from locust import HttpUser, between, task
+from locust.exception import StopUser
 
 PASSWORD = os.environ.get("QSERVE_LOAD_PASSWORD", "")
 
@@ -22,9 +23,10 @@ class QServeLoadUser(HttpUser):
         self.user_index = index % 30
         self.username = f"load-s{self.site_index}-u{self.user_index}"
         self.device_id = f"load-device-{self.site_index}-{self.user_index}"
-        self.authenticate()
+        if not self.authenticate():
+            raise StopUser()
 
-    def authenticate(self) -> None:
+    def authenticate(self) -> bool:
         with self.client.post(
             "/api/auth/login",
             json={
@@ -37,7 +39,7 @@ class QServeLoadUser(HttpUser):
         ) as response:
             if response.status_code != 200:
                 response.failure(f"Login returned {response.status_code}")
-                return
+                return False
             payload = response.json()
             self.token = payload["access_token"]
             self.refresh_token = payload["refresh_token"]
@@ -45,6 +47,7 @@ class QServeLoadUser(HttpUser):
                 role["site_id"] for role in payload["user"]["roles"] if role["site_id"]
             )
             response.success()
+            return True
 
     def headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"}
