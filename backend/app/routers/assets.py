@@ -12,7 +12,6 @@ from app.audit import record_audit
 from app.db import get_db
 from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import Asset, Site, utcnow
-from app.routers.common import can
 from app.schemas import AssetCreate, AssetUpdate, SiteCreate, asset_payload
 from app.services.scopes import accessible_site_scope, permission_scope, requested_scope
 
@@ -61,6 +60,8 @@ def list_assets(
     asset_type: str | None = None,
     parent_id: UUID | None = None,
     search: str | None = Query(default=None, max_length=200),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
@@ -77,12 +78,10 @@ def list_assets(
     if search:
         pattern = f"%{search}%"
         statement = statement.where(Asset.name.ilike(pattern) | Asset.code.ilike(pattern))
-    assets = db.scalars(statement.order_by(Asset.code).limit(500)).all()
-    return [
-        asset_payload(asset)
-        for asset in assets
-        if can(context, "asset.read", asset.site_id, asset.domain)
-    ]
+    assets = db.scalars(
+        statement.order_by(Asset.code, Asset.id).offset(offset).limit(limit)
+    ).all()
+    return [asset_payload(asset) for asset in assets]
 
 
 @router.post("/assets", status_code=201)

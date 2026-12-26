@@ -2,7 +2,7 @@ from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -11,9 +11,9 @@ from app.canonical import hash_value
 from app.db import get_db
 from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import DocumentTemplate, TemplateStatus, utcnow
-from app.routers.common import can
 from app.schemas import TemplateCreate, TemplateStatusChange, template_payload
 from app.services.acceptance import validate_template_content
+from app.services.scopes import permission_scope
 from app.services.signatures import create_signature, signature_payload
 
 router = APIRouter(prefix="/api/templates", tags=["templates"])
@@ -45,13 +45,13 @@ def get_template(db: Session, template_id: UUID) -> DocumentTemplate:
 def list_templates(
     site_id: UUID | None = None,
     domain: str | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
-    statement = (
-        select(DocumentTemplate)
-        .order_by(DocumentTemplate.code, DocumentTemplate.version.desc())
-        .limit(500)
+    statement = select(DocumentTemplate).where(
+        permission_scope(context, "template.read", DocumentTemplate.site_id, DocumentTemplate.domain)
     )
     if site_id is not None:
         statement = statement.where(
@@ -59,11 +59,10 @@ def list_templates(
         )
     if domain:
         statement = statement.where(DocumentTemplate.domain == domain)
-    return [
-        template_payload(item)
-        for item in db.scalars(statement)
-        if can(context, "template.read", item.site_id, item.domain)
-    ]
+    statement = statement.order_by(
+        DocumentTemplate.code, DocumentTemplate.version.desc(), DocumentTemplate.id
+    ).offset(offset).limit(limit)
+    return [template_payload(item) for item in db.scalars(statement)]
 
 
 @router.post("", status_code=201)

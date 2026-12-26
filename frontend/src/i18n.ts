@@ -87,6 +87,7 @@ const fr = {
   auditValid: 'Chaîne d’audit valide',
   exportAudit: 'Exporter l’audit CSV',
   search: 'Rechercher',
+  loadMore: 'Charger 100 de plus',
   allSites: 'Tous les sites',
 };
 
@@ -177,6 +178,7 @@ const en: typeof fr = {
   auditValid: 'Audit chain is valid',
   exportAudit: 'Export audit CSV',
   search: 'Search',
+  loadMore: 'Load 100 more',
   allSites: 'All sites',
 };
 

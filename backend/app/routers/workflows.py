@@ -21,6 +21,7 @@ from app.models import User, WorkflowDefinition, WorkflowTask, utcnow
 from app.routers.common import can, get_protocol
 from app.schemas import TaskComplete, TaskDelegate, WorkflowCreate, WorkflowStatusChange
 from app.security import user_can_authenticate
+from app.services.scopes import permission_scope
 from app.services.signatures import create_signature, signature_payload
 from app.services.workflow_tasks import (
     assert_task_actionable,
@@ -51,14 +52,14 @@ WORKFLOW_PERMISSIONS = {
 def list_workflows(
     site_id: UUID | None = None,
     domain: str | None = Query(default=None, max_length=80),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
     authorize_any(context, "workflow.read")
-    statement = (
-        select(WorkflowDefinition)
-        .order_by(WorkflowDefinition.code, WorkflowDefinition.version.desc())
-        .limit(500)
+    statement = select(WorkflowDefinition).where(
+        permission_scope(context, "workflow.read", WorkflowDefinition.site_id, WorkflowDefinition.domain)
     )
     if site_id is not None:
         statement = statement.where(
@@ -66,11 +67,10 @@ def list_workflows(
         )
     if domain is not None:
         statement = statement.where(WorkflowDefinition.domain == domain)
-    return [
-        workflow_payload(item)
-        for item in db.scalars(statement)
-        if can(context, "workflow.read", item.site_id, item.domain)
-    ]
+    statement = statement.order_by(
+        WorkflowDefinition.code, WorkflowDefinition.version.desc(), WorkflowDefinition.id
+    ).offset(offset).limit(limit)
+    return [workflow_payload(item) for item in db.scalars(statement)]
 
 
 @router.post("/workflows", status_code=201)

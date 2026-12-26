@@ -25,7 +25,7 @@ from app.models import (
     WorkflowDefinition,
     utcnow,
 )
-from app.routers.common import add_months, can, get_protocol
+from app.routers.common import add_months, get_protocol
 from app.schemas import (
     ProtocolCreate,
     ProtocolStatusChange,
@@ -115,28 +115,24 @@ def list_protocols(
     domain: str | None = None,
     status: ProtocolStatus | None = None,
     asset_id: UUID | None = None,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
     authorize_any(context, "protocol.read")
-    statement = (
-        select(Protocol)
-        .where(
-            permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
-            *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
-        )
-        .order_by(Protocol.updated_at.desc())
-        .limit(500)
+    statement = select(Protocol).where(
+        permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+        *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
     )
     if status:
         statement = statement.where(Protocol.status == status)
     if asset_id:
         statement = statement.where(Protocol.asset_id == asset_id)
-    return [
-        protocol_payload(item)
-        for item in db.scalars(statement)
-        if can(context, "protocol.read", item.site_id, item.domain)
-    ]
+    statement = statement.order_by(
+        Protocol.updated_at.desc(), Protocol.code, Protocol.id
+    ).offset(offset).limit(limit)
+    return [protocol_payload(item) for item in db.scalars(statement)]
 
 
 @router.post("", status_code=201)

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { apiRequest } from '../lib/api';
 import type { SessionManager } from '../lib/session';
 import { displayDate, errorMessage } from '../lib/ui';
+import { PAGE_SIZE, appendUnique, pagedPath } from '../lib/pagination';
 import type { Language } from '../i18n';
 import type { JsonValue, Site, WorkflowDefinition, WorkflowTask } from '../types';
 
@@ -55,6 +56,8 @@ export default function WorkflowPanel({ session, online, language, protocolId }:
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
+  const [workflowOffset, setWorkflowOffset] = useState(0);
+  const [workflowHasMore, setWorkflowHasMore] = useState(false);
   const [tasks, setTasks] = useState<WorkflowTask[]>([]);
   const [sites, setSites] = useState<Site[]>([]);
   const [code, setCode] = useState('');
@@ -83,20 +86,35 @@ export default function WorkflowPanel({ session, online, language, protocolId }:
   async function load(): Promise<void> {
     await session.authorized(async (token) => {
       const [workflowList, siteList, taskList] = await Promise.all([
-        apiRequest<WorkflowDefinition[]>(session.baseUrl, '/api/workflows', token),
+        apiRequest<WorkflowDefinition[]>(session.baseUrl, pagedPath('/api/workflows', {}, 0), token),
         apiRequest<Site[]>(session.baseUrl, '/api/sites', token),
         protocolId ? apiRequest<WorkflowTask[]>(session.baseUrl, `/api/tasks?protocol_id=${encodeURIComponent(protocolId)}`, token) : Promise.resolve([]),
       ]);
       setWorkflows(workflowList);
+      setWorkflowOffset(workflowList.length);
+      setWorkflowHasMore(workflowList.length === PAGE_SIZE);
       setSites(siteList);
       setTasks(taskList);
     });
+  }
+
+  async function loadMoreWorkflows(): Promise<void> {
+    const page = await session.authorized((token) => apiRequest<WorkflowDefinition[]>(
+      session.baseUrl,
+      pagedPath('/api/workflows', {}, workflowOffset),
+      token,
+    ));
+    setWorkflows((current) => appendUnique(current, page));
+    setWorkflowOffset((current) => current + page.length);
+    setWorkflowHasMore(page.length === PAGE_SIZE);
   }
 
   useEffect(() => {
     if (online) void run(load);
     else {
       setWorkflows([]);
+      setWorkflowOffset(0);
+      setWorkflowHasMore(false);
       setTasks([]);
     }
   }, [online, protocolId]);
@@ -168,7 +186,7 @@ export default function WorkflowPanel({ session, online, language, protocolId }:
 
     <form className="panel" onSubmit={(event) => void createWorkflow(event)}><h2>{text(language, 'Nouvelle définition', 'New definition')}</h2><div className="form-grid"><label>{text(language, 'Code', 'Code')}<input required value={code} onChange={(event) => setCode(event.target.value)} /></label><label>{text(language, 'Domaine', 'Domain')}<input required value={domain} onChange={(event) => setDomain(event.target.value)} /></label><label>{text(language, 'Site (vide = global)', 'Site (empty = global)')}<select value={siteId} onChange={(event) => setSiteId(event.target.value)}><option value="">—</option>{sites.map((site) => <option key={site.id} value={site.id}>{site.code} — {site.name}</option>)}</select></label><label className="wide">Definition JSON<textarea className="code-input" required value={definition} onChange={(event) => setDefinition(event.target.value)} /></label></div><button type="submit" disabled={!online || busy}>{text(language, 'Créer le brouillon', 'Create draft')}</button></form>
 
-    <div className="panel"><h2>{text(language, 'Définitions', 'Definitions')}</h2>{workflows.map((workflow) => <article className="conflict" key={workflow.id}><div className="card-title"><strong>{workflow.code} v{workflow.version}</strong><span className="badge">{workflow.status}</span></div><p className="muted">{workflow.domain} · {workflow.site_id ?? 'Global'} · {displayDate(workflow.updated_at, language)}</p><code>{workflow.content_hash}</code><details><summary>Definition</summary><pre className="data-preview">{JSON.stringify(workflow.definition, null, 2)}</pre></details><div className="form-grid"><label>{text(language, 'Motif', 'Reason')}<input value={reason} onChange={(event) => setReason(event.target.value)} /></label><label>{text(language, 'Mot de passe de signature', 'Signature password')}<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /></label><label>MFA<input value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} autoComplete="one-time-code" /></label></div><div className="button-row">{(TRANSITIONS[workflow.status] ?? []).map((target) => <button key={target} className="secondary" disabled={!online || busy} onClick={() => void changeStatus(workflow.id, target)}>{target}</button>)}</div></article>)}</div>
+    <div className="panel"><h2>{text(language, 'Définitions', 'Definitions')}</h2>{workflowHasMore && <button className="secondary" disabled={!online || busy} onClick={() => void run(loadMoreWorkflows)}>{text(language, 'Charger 100 de plus', 'Load 100 more')}</button>}{workflows.map((workflow) => <article className="conflict" key={workflow.id}><div className="card-title"><strong>{workflow.code} v{workflow.version}</strong><span className="badge">{workflow.status}</span></div><p className="muted">{workflow.domain} · {workflow.site_id ?? 'Global'} · {displayDate(workflow.updated_at, language)}</p><code>{workflow.content_hash}</code><details><summary>Definition</summary><pre className="data-preview">{JSON.stringify(workflow.definition, null, 2)}</pre></details><div className="form-grid"><label>{text(language, 'Motif', 'Reason')}<input value={reason} onChange={(event) => setReason(event.target.value)} /></label><label>{text(language, 'Mot de passe de signature', 'Signature password')}<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /></label><label>MFA<input value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} autoComplete="one-time-code" /></label></div><div className="button-row">{(TRANSITIONS[workflow.status] ?? []).map((target) => <button key={target} className="secondary" disabled={!online || busy} onClick={() => void changeStatus(workflow.id, target)}>{target}</button>)}</div></article>)}</div>
 
     <div className="panel"><h2>{text(language, 'Tâches du protocole ouvert', 'Open protocol tasks')}</h2>{!protocolId ? <p className="muted">{text(language, 'Ouvrez un protocole pour afficher ses tâches.', 'Open a protocol to display its tasks.')}</p> : tasks.length === 0 ? <p>—</p> : tasks.map((task) => <article className="conflict" key={task.id}><div className="card-title"><strong>{task.stage} / {task.step_key}</strong><span className={`badge ${task.status === 'completed' ? 'ok' : 'warning'}`}>{task.status}</span></div><p className="muted">{task.mode} · position {task.position} · {text(language, 'assigné à', 'assigned to')} {task.assignee_id}</p><p className="muted">{text(language, 'Échéance', 'Due')}: {displayDate(task.due_at, language)} · v{task.version}</p><div className="form-grid"><label>{text(language, 'Motif de complétion', 'Completion reason')}<input value={taskReasons[task.id] ?? ''} onChange={(event) => setTaskReasons((current) => ({ ...current, [task.id]: event.target.value }))} /></label><label>{text(language, 'Mot de passe / MFA', 'Password / MFA')}<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /></label><label>MFA<input value={mfaCode} onChange={(event) => setMfaCode(event.target.value)} autoComplete="one-time-code" /></label></div><div className="button-row"><button disabled={!online || busy || task.status !== 'pending'} onClick={() => void completeTask(task.id)}>{text(language, 'Terminer', 'Complete')}{task.signature_required ? ' + signature' : ''}</button></div>{task.status === 'pending' && task.delegable && <div className="form-grid"><label>{text(language, 'Nouvel assigné (user ID)', 'New assignee (user ID)')}<input value={delegates[task.id]?.assigneeId ?? ''} onChange={(event) => setDelegates((current) => ({ ...current, [task.id]: { assigneeId: event.target.value, reason: current[task.id]?.reason ?? '' } }))} /></label><label>{text(language, 'Motif de délégation', 'Delegation reason')}<input value={delegates[task.id]?.reason ?? ''} onChange={(event) => setDelegates((current) => ({ ...current, [task.id]: { assigneeId: current[task.id]?.assigneeId ?? '', reason: event.target.value } }))} /></label></div>}{task.status === 'pending' && task.delegable && <button className="secondary" disabled={!online || busy} onClick={() => void delegateTask(task.id)}>{text(language, 'Déléguer', 'Delegate')}</button>}</article>)}</div>
   </section>;

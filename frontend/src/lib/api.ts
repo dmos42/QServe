@@ -1,4 +1,5 @@
 import type { LoginResponse, Protocol, SignedPackage, SyncEvent, SyncReceipt, User } from '../types';
+import { pagedPath } from './pagination';
 
 export class ApiError extends Error {
   constructor(public readonly status: number, public readonly body: unknown) {
@@ -43,9 +44,9 @@ export function refreshRequest(baseUrl: string, refreshToken: string, deviceId: 
   return request<LoginResponse>(baseUrl, '/api/auth/refresh', jsonInit('POST', { refresh_token: refreshToken, device_id: deviceId }));
 }
 
-export function protocolsRequest(baseUrl: string, token: string, siteId?: string): Promise<Protocol[]> {
-  const query = siteId ? `?site_id=${encodeURIComponent(siteId)}` : '';
-  return request<Protocol[]>(baseUrl, `/api/protocols${query}`, jsonInit('GET', undefined, token));
+export function protocolsRequest(baseUrl: string, token: string, siteId?: string, offset = 0, limit = 500): Promise<Protocol[]> {
+  const path = pagedPath('/api/protocols', { site_id: siteId }, offset, limit);
+  return request<Protocol[]>(baseUrl, path, jsonInit('GET', undefined, token));
 }
 
 export function packageRequest(baseUrl: string, token: string, protocolId: string, deviceId: string): Promise<SignedPackage> {

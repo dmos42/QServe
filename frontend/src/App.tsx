@@ -6,6 +6,7 @@ import { QServeDatabase, type OutboxRecord } from './lib/db';
 import { SessionManager } from './lib/session';
 import { cancelConflict, changeProtocolStatus, createDeviation, downloadProtocol, resolveConflict, saveAttachment, saveResult, storedProtocols, synchronize } from './lib/protocol';
 import { displayDate, errorMessage, saveBlob } from './lib/ui';
+import { PAGE_SIZE, appendUnique, pagedPath } from './lib/pagination';
 import { translate, type CopyKey, type Language } from './i18n';
 
 const OperationsPanel = lazy(() => import('./components/OperationsPanel'));
@@ -58,6 +59,8 @@ export default function App() {
   const [baseUrl, setBaseUrl] = useState(() => localStorage.getItem('qserve.server') ?? '');
   const [tab, setTab] = useState<Tab>('protocols');
   const [protocols, setProtocols] = useState<Protocol[]>([]);
+  const [protocolOffset, setProtocolOffset] = useState(0);
+  const [protocolHasMore, setProtocolHasMore] = useState(false);
   const [packages, setPackages] = useState<SignedPackage[]>([]);
   const [selected, setSelected] = useState<SignedPackage | null>(null);
   const [executionStatus, setExecutionStatus] = useState('');
@@ -78,8 +81,14 @@ export default function App() {
   const [showCreate, setShowCreate] = useState(false);
   const [sites, setSites] = useState<Site[]>([]);
   const [templates, setTemplates] = useState<Template[]>([]);
+  const [templateOffset, setTemplateOffset] = useState(0);
+  const [templateHasMore, setTemplateHasMore] = useState(false);
   const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
+  const [workflowOffset, setWorkflowOffset] = useState(0);
+  const [workflowHasMore, setWorkflowHasMore] = useState(false);
   const [assets, setAssets] = useState<Asset[]>([]);
+  const [assetOffset, setAssetOffset] = useState(0);
+  const [assetHasMore, setAssetHasMore] = useState(false);
   const [newProtocol, setNewProtocol] = useState({ siteId: '', templateId: '', assetId: '', workflowId: '', code: '', months: '12' });
   const [reportConclusion, setReportConclusion] = useState('');
   const [reports, setReports] = useState<Report[]>([]);
@@ -135,8 +144,10 @@ export default function App() {
   async function refresh(): Promise<void> {
     if (!session.user) return;
     try {
-      const available = await session.authorized((token) => protocolsRequest(session.baseUrl, token));
+      const available = await session.authorized((token) => protocolsRequest(session.baseUrl, token, undefined, 0, PAGE_SIZE));
       setProtocols(available);
+      setProtocolOffset(available.length);
+      setProtocolHasMore(available.length === PAGE_SIZE);
       session.online = true;
       setOnline(true);
     } catch (reason) {
@@ -148,6 +159,21 @@ export default function App() {
       }
     }
     await loadLocal();
+  }
+
+  async function loadMoreProtocols(): Promise<void> {
+    await perform(async () => {
+      const page = await session.authorized((token) => protocolsRequest(
+        session.baseUrl,
+        token,
+        undefined,
+        protocolOffset,
+        PAGE_SIZE,
+      ));
+      setProtocols((current) => appendUnique(current, page));
+      setProtocolOffset((current) => current + page.length);
+      setProtocolHasMore(page.length === PAGE_SIZE);
+    });
   }
 
   async function login(mode: LoginMode): Promise<void> {
@@ -179,6 +205,8 @@ export default function App() {
       setOnline(false);
       setSelected(null);
       setProtocols([]);
+      setProtocolOffset(0);
+      setProtocolHasMore(false);
       setPackages([]);
       setOutbox([]);
       setReceipts([]);
@@ -337,22 +365,76 @@ export default function App() {
     await perform(async () => {
       const [siteList, templateList, workflowList] = await Promise.all([
         session.authorized((token) => apiRequest<Site[]>(session.baseUrl, '/api/sites', token)),
-        session.authorized((token) => apiRequest<Template[]>(session.baseUrl, '/api/templates', token)),
-        session.authorized((token) => apiRequest<WorkflowDefinition[]>(session.baseUrl, '/api/workflows', token)),
+        session.authorized((token) => apiRequest<Template[]>(session.baseUrl, pagedPath('/api/templates', {}, 0), token)),
+        session.authorized((token) => apiRequest<WorkflowDefinition[]>(session.baseUrl, pagedPath('/api/workflows', {}, 0), token)),
       ]);
       setSites(siteList);
       setTemplates(templateList);
+      setTemplateOffset(templateList.length);
+      setTemplateHasMore(templateList.length === PAGE_SIZE);
       setWorkflows(workflowList);
+      setWorkflowOffset(workflowList.length);
+      setWorkflowHasMore(workflowList.length === PAGE_SIZE);
       setShowCreate(true);
+    });
+  }
+
+  async function loadMoreTemplates(): Promise<void> {
+    await perform(async () => {
+      const page = await session.authorized((token) => apiRequest<Template[]>(
+        session.baseUrl,
+        pagedPath('/api/templates', {}, templateOffset),
+        token,
+      ));
+      setTemplates((current) => appendUnique(current, page));
+      setTemplateOffset((current) => current + page.length);
+      setTemplateHasMore(page.length === PAGE_SIZE);
+    });
+  }
+
+  async function loadMoreWorkflows(): Promise<void> {
+    await perform(async () => {
+      const page = await session.authorized((token) => apiRequest<WorkflowDefinition[]>(
+        session.baseUrl,
+        pagedPath('/api/workflows', {}, workflowOffset),
+        token,
+      ));
+      setWorkflows((current) => appendUnique(current, page));
+      setWorkflowOffset((current) => current + page.length);
+      setWorkflowHasMore(page.length === PAGE_SIZE);
     });
   }
 
   async function selectSite(siteId: string): Promise<void> {
     setNewProtocol((current) => ({ ...current, siteId, assetId: '' }));
-    if (!siteId) { setAssets([]); return; }
+    if (!siteId) {
+      setAssets([]);
+      setAssetOffset(0);
+      setAssetHasMore(false);
+      return;
+    }
     await perform(async () => {
-      const assetList = await session.authorized((token) => apiRequest<Asset[]>(session.baseUrl, `/api/assets?site_id=${encodeURIComponent(siteId)}`, token));
+      const assetList = await session.authorized((token) => apiRequest<Asset[]>(
+        session.baseUrl,
+        pagedPath('/api/assets', { site_id: siteId }, 0),
+        token,
+      ));
       setAssets(assetList);
+      setAssetOffset(assetList.length);
+      setAssetHasMore(assetList.length === PAGE_SIZE);
+    });
+  }
+
+  async function loadMoreAssets(): Promise<void> {
+    await perform(async () => {
+      const page = await session.authorized((token) => apiRequest<Asset[]>(
+        session.baseUrl,
+        pagedPath('/api/assets', { site_id: newProtocol.siteId }, assetOffset),
+        token,
+      ));
+      setAssets((current) => appendUnique(current, page));
+      setAssetOffset((current) => current + page.length);
+      setAssetHasMore(page.length === PAGE_SIZE);
     });
   }
 
@@ -453,8 +535,11 @@ export default function App() {
           <h2>{t('created')}</h2>
           <label>{t('allSites')}<select value={newProtocol.siteId} onChange={(event) => void selectSite(event.target.value)} required><option value="">—</option>{sites.map((site) => <option key={site.id} value={site.id}>{site.code} — {site.name}</option>)}</select></label>
           <label>{t('template')}<select value={newProtocol.templateId} onChange={(event) => setNewProtocol((current) => ({ ...current, templateId: event.target.value }))} required><option value="">—</option>{templates.filter((template) => template.status === 'effective').map((template) => <option key={template.id} value={template.id}>{template.code} v{template.version}</option>)}</select></label>
+          {templateHasMore && <button type="button" className="secondary" onClick={() => void loadMoreTemplates()}>{t('loadMore')}</button>}
           <label>Workflow<select value={newProtocol.workflowId} onChange={(event) => setNewProtocol((current) => ({ ...current, workflowId: event.target.value }))}><option value="">—</option>{workflows.filter((workflow) => workflow.status === 'effective' && workflow.domain === templates.find((template) => template.id === newProtocol.templateId)?.domain && (workflow.site_id === null || workflow.site_id === newProtocol.siteId)).map((workflow) => <option key={workflow.id} value={workflow.id}>{workflow.code} v{workflow.version}</option>)}</select></label>
+          {workflowHasMore && <button type="button" className="secondary" onClick={() => void loadMoreWorkflows()}>{t('loadMore')}</button>}
           <label>{t('asset')}<select value={newProtocol.assetId} onChange={(event) => setNewProtocol((current) => ({ ...current, assetId: event.target.value }))} required><option value="">—</option>{assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.code} — {asset.name}</option>)}</select></label>
+          {assetHasMore && <button type="button" className="secondary" onClick={() => void loadMoreAssets()}>{t('loadMore')}</button>}
           <label>{t('code')}<input value={newProtocol.code} onChange={(event) => setNewProtocol((current) => ({ ...current, code: event.target.value }))} /></label>
           <label>Requalification (months)<input type="number" min="1" max="120" value={newProtocol.months} onChange={(event) => setNewProtocol((current) => ({ ...current, months: event.target.value }))} /></label>
           <div className="button-row"><button type="submit">{t('create')}</button><button type="button" className="secondary" onClick={() => setShowCreate(false)}>{t('close')}</button></div>
@@ -465,6 +550,7 @@ export default function App() {
             return <article className="protocol-card" key={protocol.id}><div className="card-title"><h2>{protocol.code}</h2><span className="badge">{protocol.status}</span></div><p>{t('asset')}: <strong>{protocol.asset_id}</strong></p><p className="muted">{protocol.domain} · v{protocol.version}</p><div className="button-row">{signed ? <button onClick={() => void perform(() => openPackage(signed))}>{t('open')}</button> : <button onClick={() => void download(protocol.id, true)} disabled={!online}>{t('download')}</button>}{signed && online && <button className="secondary" onClick={() => void download(protocol.id)}>{t('refresh')}</button>}</div></article>;
           })}
         </div>
+        {online && protocolHasMore && <button className="secondary" onClick={() => void loadMoreProtocols()}>{t('loadMore')}</button>}
         {protocolRows.length === 0 && <p className="empty">{t('noProtocols')}</p>}
       </section>}
       {tab === 'execution' && selected && <section>
