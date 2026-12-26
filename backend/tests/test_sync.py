@@ -1,8 +1,10 @@
+from datetime import timedelta
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import select
 
-from app.models import ProtocolResult, SyncBatch, SyncEvent
+from app.models import OfflineGrant, OfflinePackage, ProtocolResult, SyncBatch, SyncEvent, utcnow
 from app.services.signing import get_signing_service
 from tests.conftest import Environment, create_running_protocol
 from tests.sync_helpers import SyncFactory, download_package
@@ -112,6 +114,114 @@ def test_sync_requires_valid_offline_package(env: Environment) -> None:
     )
     assert response.status_code == 409
     assert response.json()["failures"][0]["code"] == "offline_package_required"
+
+
+def test_multi_day_offline_access_enforces_grant_and_package_expiry(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    protocol, _ = create_running_protocol(env)
+    env.login("executor")
+    grant = env.db.scalars(
+        select(OfflineGrant)
+        .where(OfflineGrant.user_id == env.users["executor"].id)
+        .order_by(OfflineGrant.issued_at.desc())
+    ).first()
+    assert grant is not None
+    issued_at = grant.issued_at
+    monkeypatch.setattr(
+        "app.routers.protocols.utcnow", lambda: issued_at + timedelta(hours=1)
+    )
+    download_package(env, protocol["id"])
+    factory = SyncFactory(env)
+
+    monkeypatch.setattr(
+        "app.routers.sync.utcnow", lambda: issued_at + timedelta(hours=167)
+    )
+    first = factory.event(
+        protocol["id"], "result", {"step_key": "temperature", "value": 20, "is_complete": True}
+    )
+    accepted = factory.send([first])
+    assert accepted.status_code == 200, accepted.text
+
+    monkeypatch.setattr(
+        "app.routers.sync.utcnow", lambda: issued_at + timedelta(hours=168, minutes=30)
+    )
+    second = factory.event(
+        protocol["id"], "result", {"step_key": "pressure", "value": 2, "is_complete": True}
+    )
+    expired_grant = factory.send([second])
+    assert expired_grant.status_code == 409, expired_grant.text
+    assert expired_grant.json()["failures"][0]["code"] == "offline_grant_required"
+
+    factory.previous_hash = first["client_hash"]
+    monkeypatch.setattr(
+        "app.routers.sync.utcnow", lambda: issued_at + timedelta(hours=169, minutes=30)
+    )
+    third = factory.event(
+        protocol["id"], "result", {"step_key": "visual", "value": "OK", "is_complete": True}
+    )
+    expired_package = factory.send([third])
+    assert expired_package.status_code == 409, expired_package.text
+    assert expired_package.json()["failures"][0]["code"] == "offline_package_required"
+    assert len(env.db.scalars(select(ProtocolResult)).all()) == 1
+
+
+def test_revoked_latest_grant_does_not_fall_back_to_an_older_grant(env: Environment) -> None:
+    protocol, _ = create_running_protocol(env)
+    download_package(env, protocol["id"])
+    env.login("executor")
+    grants = env.db.scalars(
+        select(OfflineGrant)
+        .where(OfflineGrant.user_id == env.users["executor"].id)
+        .order_by(OfflineGrant.issued_at.desc())
+    ).all()
+    assert len(grants) >= 2
+    grants[0].revoked_at = utcnow()
+    env.db.commit()
+    factory = SyncFactory(env)
+
+    response = factory.send(
+        [
+            factory.event(
+                protocol["id"],
+                "result",
+                {"step_key": "temperature", "value": 20, "is_complete": True},
+            )
+        ]
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["failures"][0]["code"] == "offline_grant_required"
+    assert len(env.db.scalars(select(ProtocolResult)).all()) == 0
+
+
+def test_revoked_latest_package_does_not_fall_back_to_an_older_package(env: Environment) -> None:
+    protocol, _ = create_running_protocol(env)
+    download_package(env, protocol["id"])
+    download_package(env, protocol["id"])
+    packages = env.db.scalars(
+        select(OfflinePackage)
+        .where(OfflinePackage.user_id == env.users["executor"].id)
+        .order_by(OfflinePackage.issued_at.desc())
+    ).all()
+    assert len(packages) >= 2
+    packages[0].revoked_at = utcnow()
+    env.db.commit()
+    factory = SyncFactory(env)
+
+    response = factory.send(
+        [
+            factory.event(
+                protocol["id"],
+                "result",
+                {"step_key": "temperature", "value": 20, "is_complete": True},
+            )
+        ]
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["failures"][0]["code"] == "offline_package_required"
+    assert len(env.db.scalars(select(ProtocolResult)).all()) == 0
 
 
 def test_offline_approval_is_forbidden(env: Environment) -> None:

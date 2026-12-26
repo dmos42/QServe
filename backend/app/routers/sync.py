@@ -75,12 +75,15 @@ def validate_package(db: Session, protocol: Protocol, context: AuthContext, devi
             OfflinePackage.protocol_id == protocol.id,
             OfflinePackage.user_id == context.user.id,
             OfflinePackage.device_id == device_id,
-            OfflinePackage.revoked_at.is_(None),
         )
         .order_by(OfflinePackage.issued_at.desc())
         .limit(1)
     )
-    if package is None or as_utc(package.expires_at) <= utcnow():
+    if (
+        package is None
+        or package.revoked_at is not None
+        or as_utc(package.expires_at) <= utcnow()
+    ):
         raise SyncFailure(409, "offline_package_required", "A valid offline package is required")
     signer = get_signing_service()
     grant = db.scalar(
@@ -88,13 +91,13 @@ def validate_package(db: Session, protocol: Protocol, context: AuthContext, devi
         .where(
             OfflineGrant.user_id == context.user.id,
             OfflineGrant.device_id == device_id,
-            OfflineGrant.revoked_at.is_(None),
         )
         .order_by(OfflineGrant.issued_at.desc())
         .limit(1)
     )
     if (
         grant is None
+        or grant.revoked_at is not None
         or as_utc(grant.expires_at) <= utcnow()
         or grant.payload.get("offline_allowed") is False
         or not signer.verify_value(grant.payload, grant.signature)
