@@ -27,7 +27,7 @@ from app.dependencies import AuthContext
 from app.models import BackupRecord, utcnow
 from app.services.signing import get_signing_service
 
-STORAGE_DIRECTORIES = ("attachments", "imports", "reports")
+STORAGE_DIRECTORIES = ("attachments", "imports", "reports", "raw-data")
 EXPORT_TABLES = (
     "users",
     "roles",
@@ -38,6 +38,7 @@ EXPORT_TABLES = (
     "protocols",
     "protocol_results",
     "attachments",
+    "raw_data_sets",
     "deviations",
     "audit_events",
     "audit_chain",

@@ -19,9 +19,11 @@ from app.routers import (
     auth,
     backup,
     deviations,
+    exports,
     imports,
     operations,
     protocols,
+    raw_data,
     reports,
     signatures,
     sync,
@@ -109,8 +111,10 @@ app.include_router(operations.router)
 app.include_router(templates.router)
 app.include_router(workflows.router)
 app.include_router(protocols.router)
+app.include_router(raw_data.router)
 app.include_router(reports.router)
 app.include_router(sync.router)
 app.include_router(deviations.router)
+app.include_router(exports.router)
 app.include_router(signatures.router)
 app.include_router(admin.router)

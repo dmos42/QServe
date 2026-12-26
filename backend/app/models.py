@@ -333,6 +333,25 @@ class Attachment(Base):
     deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class RawDataSet(Base):
+    __tablename__ = "raw_data_sets"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    protocol_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("protocols.id"), index=True)
+    result_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("protocol_results.id"), nullable=True
+    )
+    attachment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("attachments.id"), unique=True)
+    format: Mapped[str] = mapped_column(String(20))
+    unit: Mapped[str] = mapped_column(String(40))
+    records_uri: Mapped[str] = mapped_column(Text)
+    records_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    record_count: Mapped[int] = mapped_column(Integer)
+    raw_metadata: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
+    created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
 class Deviation(Base):
     __tablename__ = "deviations"
 

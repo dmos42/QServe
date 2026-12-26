@@ -15,7 +15,10 @@ def upgrade() -> None:
     WorkflowTask.__table__.create(bind=bind, checkfirst=True)
     task_columns = {column["name"] for column in sa.inspect(bind).get_columns("workflow_tasks")}
     if "position" not in task_columns:
-        op.add_column("workflow_tasks", sa.Column("position", sa.Integer(), nullable=False, server_default="0"))
+        op.add_column(
+            "workflow_tasks",
+            sa.Column("position", sa.Integer(), nullable=False, server_default="0"),
+        )
     columns = {column["name"] for column in sa.inspect(bind).get_columns("protocols")}
     if "workflow_id" not in columns:
         op.add_column(
