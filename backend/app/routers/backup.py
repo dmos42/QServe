@@ -63,8 +63,10 @@ def download_backup(
     item = db.get(BackupRecord, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Backup not found")
+    if item.status != "completed" or item.storage_uri is None:
+        raise HTTPException(status_code=409, detail="Backup content is not available")
     path = Path(item.storage_uri)
-    if not path.exists() or file_sha256(path) != item.sha256:
+    if not path.is_file() or file_sha256(path) != item.sha256:
         raise HTTPException(status_code=409, detail="Backup integrity failure")
     record_audit(
         db, "backup.consulted", "backup", item.id, context.user.id, request_id=context.request_id
@@ -117,7 +119,7 @@ async def restore_backup_route(
                 kind="restore",
                 filename=file.filename or "restore.zip",
                 sha256=actual_sha256,
-                storage_uri=str(temporary),
+                storage_uri=None,
                 size_bytes=size,
                 status="failed",
                 details={"reason": reason, "error": str(exc)[:500]},

@@ -124,16 +124,17 @@ def _datetime_value(value: Any, field: str) -> datetime | None:
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
-        return value
-    if isinstance(value, date):
-        return datetime.combine(value, datetime.min.time())
-    if not isinstance(value, str):
+        parsed = value
+    elif isinstance(value, date):
+        raise ValueError(f"{field} must include a timezone")
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"Invalid {field}") from exc
+    else:
         raise ValueError(f"Invalid {field}")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError(f"Invalid {field}") from exc
-    if parsed.tzinfo is None:
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field} must include a timezone")
     return parsed
 
@@ -173,10 +174,10 @@ def validate_asset_rows(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     fields = _mapping(mapping)
     sites = db.scalars(select(Site).where(Site.active.is_(True))).all()
-    sites_by_code = {site.code: site for site in sites}
+    sites_by_code = {site.code.upper(): site for site in sites}
     sites_by_id = {str(site.id): site for site in sites}
     existing = {
-        asset.code: asset
+        asset.code.upper(): asset
         for asset in db.scalars(select(Asset).where(Asset.deleted_at.is_(None))).all()
     }
     valid: list[dict[str, Any]] = []
@@ -190,6 +191,7 @@ def validate_asset_rows(
             asset_type = _text(_row_value(row, fields, "asset_type"))
             if not code or not name or not domain or not asset_type:
                 raise ValueError("code, name, domain and asset_type are required")
+            code = code.upper()
             if code in seen_codes:
                 raise ValueError("Duplicate code in import")
             seen_codes.add(code)
@@ -202,6 +204,12 @@ def validate_asset_rows(
             current = existing.get(code)
             if current is not None and not update_existing:
                 raise ValueError("Asset code already exists")
+            if current is not None and (
+                current.site_id != site.id
+                or current.domain != domain
+                or current.asset_type != asset_type
+            ):
+                raise ValueError("site, domain and asset_type cannot change during import")
             status_value = (
                 _text(_row_value(row, fields, "qualification_status"))
                 or QualificationStatus.NOT_QUALIFIED.value
@@ -210,6 +218,9 @@ def validate_asset_rows(
             attributes = _attributes(_row_value(row, fields, "attributes"))
             parent_id = _uuid(_row_value(row, fields, "parent_id"), "parent_id")
             parent_code = _text(_row_value(row, fields, "parent_code"))
+            parent_code = parent_code.upper() if parent_code else None
+            if parent_id is not None and parent_code is not None:
+                raise ValueError("parent_id and parent_code are mutually exclusive")
             normalized: dict[str, Any] = {
                 "row": index,
                 "site_id": site.id,
@@ -270,67 +281,94 @@ def validate_asset_rows(
             errors.append(
                 {"row": index, "code": _text(row.get(fields["code"])), "error": str(detail)}
             )
-    _validate_parents(db, valid, existing, errors)
+    _validate_parents(valid, existing, errors)
     return valid, errors
 
 
 def _validate_parents(
-    db: Session,
     rows: list[dict[str, Any]],
     existing: dict[str, Asset],
     errors: list[dict[str, Any]],
 ) -> None:
     by_code = {str(row["code"]): row for row in rows}
+    existing_by_id = {str(asset.id): asset for asset in existing.values()}
+    parent_by_code: dict[str, str | None] = {}
+    for code, asset in existing.items():
+        parent = existing_by_id.get(str(asset.parent_id)) if asset.parent_id else None
+        parent_by_code[code] = parent.code.upper() if parent else None
     for row in rows:
+        code = str(row["code"])
         parent_code = row.get("parent_code")
         parent_id = row.get("parent_id")
-        parent: Asset | None = None
+        parent_by_code[code] = None
         if parent_code:
-            parent = existing.get(str(parent_code))
-            if parent is None and str(parent_code) in by_code:
-                parent_row = by_code[str(parent_code)]
-                parent_id = parent_row.get("parent_id")
-                if parent_row is row:
+            parent_row = by_code.get(str(parent_code))
+            if parent_row is row:
+                errors.append(
+                    {
+                        "row": row["row"],
+                        "code": code,
+                        "error": "Asset cannot be its own parent",
+                    }
+                )
+                continue
+            if parent_row is not None:
+                if parent_row["site_id"] != row["site_id"]:
                     errors.append(
                         {
                             "row": row["row"],
-                            "code": row["code"],
-                            "error": "Asset cannot be its own parent",
+                            "code": code,
+                            "error": "Parent site mismatch",
                         }
                     )
                     continue
                 row["parent_code_resolved"] = str(parent_code)
+                parent_by_code[code] = str(parent_code)
                 continue
+            parent = existing.get(str(parent_code))
             if parent is None:
                 errors.append(
-                    {"row": row["row"], "code": row["code"], "error": "Unknown parent_code"}
+                    {"row": row["row"], "code": code, "error": "Unknown parent_code"}
                 )
                 continue
-        if parent_id is not None:
-            parent = db.get(Asset, parent_id)
-            if parent is None or parent.deleted_at is not None:
+        else:
+            parent = existing_by_id.get(str(parent_id)) if parent_id is not None else None
+            if parent_id is not None and parent is None:
                 errors.append(
-                    {"row": row["row"], "code": row["code"], "error": "Unknown parent_id"}
+                    {"row": row["row"], "code": code, "error": "Unknown parent_id"}
                 )
                 continue
-        if parent is not None and parent.site_id != row["site_id"]:
-            errors.append({"row": row["row"], "code": row["code"], "error": "Parent site mismatch"})
-        row["parent_resolved"] = parent
+        if parent is not None:
+            if parent.site_id != row["site_id"]:
+                errors.append(
+                    {"row": row["row"], "code": code, "error": "Parent site mismatch"}
+                )
+                continue
+            if row.get("current") is parent:
+                errors.append(
+                    {
+                        "row": row["row"],
+                        "code": code,
+                        "error": "Asset cannot be its own parent",
+                    }
+                )
+                continue
+            row["parent_resolved"] = parent
+            parent_by_code[code] = parent.code.upper()
+    states: dict[str, int] = {}
     for row in rows:
-        seen: set[str] = set()
-        current: dict[str, Any] = row
-        while current.get("parent_code_resolved"):
-            code = str(current["parent_code_resolved"])
-            if code in seen:
-                errors.append(
-                    {"row": row["row"], "code": row["code"], "error": "Parent cycle detected"}
-                )
-                break
-            seen.add(code)
-            candidate = by_code.get(code)
-            if candidate is None:
-                break
-            current = candidate
+        path: list[str] = []
+        current = str(row["code"])
+        while current and states.get(current, 0) == 0:
+            states[current] = 1
+            path.append(current)
+            current = parent_by_code.get(current) or ""
+        if current and states.get(current) == 1:
+            errors.append(
+                {"row": row["row"], "code": row["code"], "error": "Parent cycle detected"}
+            )
+        for code in path:
+            states[code] = 2
 
 
 def apply_asset_rows(
@@ -397,16 +435,13 @@ def apply_asset_rows(
                     request_id=request_id,
                     site_id=current.site_id,
                 )
+        rows_by_code = {str(row["code"]): row for row in rows}
         for row in rows:
             item_asset: Asset = row["asset"]
             parent_code = row.get("parent_code_resolved")
-            if parent_code:
-                parent_row = next((item for item in rows if item["code"] == parent_code), None)
-                parent = parent_row.get("asset") if parent_row else None
-                if parent is not None:
-                    item_asset.parent_id = parent.id
-            elif row.get("parent_resolved") is not None:
-                item_asset.parent_id = row["parent_resolved"].id
+            parent_row = rows_by_code.get(str(parent_code)) if parent_code else None
+            parent = parent_row.get("asset") if parent_row else row.get("parent_resolved")
+            item_asset.parent_id = parent.id if parent is not None else None
         db.flush()
     return {
         "created": created,

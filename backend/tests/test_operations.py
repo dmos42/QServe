@@ -1,14 +1,20 @@
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Any
+from uuid import UUID
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.config import get_settings
-from app.models import Notification, Site
+from app.models import Asset, Notification, Protocol, Role, Site, User, UserRole
 from app.services import notifications as notification_service
-from tests.conftest import Environment, create_asset, create_running_protocol
+from tests.conftest import (
+    Environment,
+    create_asset,
+    create_effective_template,
+    create_running_protocol,
+)
 
 
 def test_search_and_dashboard_respect_site_scope(env: Environment) -> None:
@@ -138,3 +144,112 @@ def test_smtp_dispatch_uses_configured_internal_relay(
         env.db.scalars(select(Notification).where(Notification.status == "sent")).first()
         is not None
     )
+
+
+def test_dashboard_aggregates_large_volume_with_bounded_queries(env: Environment) -> None:
+    due = datetime.now(UTC) - timedelta(days=1)
+    future = datetime.now(UTC) + timedelta(days=365)
+    env.db.add_all(
+        [
+            Asset(
+                site_id=env.site.id,
+                asset_type="equipment",
+                code=f"EQ-BULK-{index:04d}",
+                name=f"Bulk equipment {index}",
+                domain="equipment",
+                qualification_due_at=due,
+                calibration_valid_until=future,
+                attributes={},
+                created_by=env.users["admin"].id,
+            )
+            for index in range(1200)
+        ]
+    )
+    env.db.commit()
+    select_count = 0
+
+    def count_selects(*args: object) -> None:
+        nonlocal select_count
+        statement = str(args[2])
+        if statement.lstrip().upper().startswith("SELECT"):
+            select_count += 1
+
+    bind = env.db.get_bind()
+    event.listen(bind, "before_cursor_execute", count_selects)
+    try:
+        response = env.client.get("/api/dashboard", headers=env.headers("author"))
+    finally:
+        event.remove(bind, "before_cursor_execute", count_selects)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["counts"]["assets"] == 1200
+    assert payload["counts"]["requalification_due"] == 1200
+    assert payload["counts"]["calibration_due"] == 0
+    assert len(payload["requalification"]) == 100
+    assert select_count <= 20, select_count
+
+
+def test_protocol_limit_is_applied_after_security_scope(env: Environment) -> None:
+    template = create_effective_template(env)
+    visible_asset = create_asset(env, code="EQ-VISIBLE")
+    other_asset = Asset(
+        site_id=env.site.id,
+        asset_type="equipment",
+        code="EQ-OTHER-DOMAIN",
+        name="Other domain",
+        domain="other",
+        attributes={},
+        created_by=env.users["admin"].id,
+    )
+    role = Role(name="scoped-protocol", permissions=["protocol.read"])
+    user = User(
+        username="scoped",
+        display_name="Scoped reader",
+        password_hash=env.users["author"].password_hash,
+        language="en",
+    )
+    env.db.add_all([other_asset, role, user])
+    env.db.flush()
+    env.db.add(
+        UserRole(
+            user_id=user.id,
+            role_id=role.id,
+            site_id=env.site.id,
+            domain="equipment",
+        )
+    )
+    now = datetime.now(UTC)
+    visible = Protocol(
+        code="PROTOCOL-VISIBLE",
+        template_id=UUID(template["id"]),
+        template_version=1,
+        asset_id=UUID(visible_asset["id"]),
+        site_id=env.site.id,
+        domain="equipment",
+        content={},
+        content_hash="1" * 64,
+        created_by=user.id,
+        updated_at=now - timedelta(days=1),
+    )
+    env.db.add(visible)
+    env.db.add_all(
+        [
+            Protocol(
+                code=f"PROTOCOL-OTHER-{index:04d}",
+                template_id=UUID(template["id"]),
+                template_version=1,
+                asset_id=other_asset.id,
+                site_id=env.site.id,
+                domain="other",
+                content={},
+                content_hash="2" * 64,
+                created_by=user.id,
+                updated_at=now + timedelta(minutes=index),
+            )
+            for index in range(500)
+        ]
+    )
+    env.db.commit()
+    response = env.client.get("/api/protocols", headers=env.headers("scoped"))
+    assert response.status_code == 200, response.text
+    assert [item["code"] for item in response.json()] == ["PROTOCOL-VISIBLE"]

@@ -3,6 +3,7 @@ import io
 from pathlib import Path
 from uuid import UUID
 
+import pytest
 from docx import Document
 from openpyxl import Workbook
 from sqlalchemy import select
@@ -131,3 +132,89 @@ def test_import_list_is_limited_to_creator_or_scope(env: Environment) -> None:
     batch = env.db.get(ImportBatch, UUID(imported.json()["id"]))
     assert batch is not None
     assert batch.report["scopes"][0]["domain"] == "equipment"
+
+
+def table_bytes(headers: list[str], rows: list[list[object]]) -> bytes:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(headers)
+    for row in rows:
+        sheet.append(row)
+    output = io.BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def test_import_normalizes_codes_and_builds_parent_hierarchy(env: Environment) -> None:
+    data = table_bytes(
+        ["site_code", "code", "name", "domain", "asset_type", "parent_code"],
+        [
+            ["PARIS", "parent-1", "Parent", "equipment", "equipment", None],
+            ["PARIS", "child-1", "Child", "equipment", "instrument", "PARENT-1"],
+        ],
+    )
+    imported = upload(env, "hierarchy.xlsx", data, dry_run=False)
+    assert imported.status_code == 201, imported.text
+    env.db.expire_all()
+    parent = env.db.scalar(select(Asset).where(Asset.code == "PARENT-1"))
+    child = env.db.scalar(select(Asset).where(Asset.code == "CHILD-1"))
+    assert parent is not None and child is not None
+    assert child.parent_id == parent.id
+    duplicate = upload(
+        env,
+        "duplicate-case.xlsx",
+        table_bytes(
+            ["site_code", "code", "name", "domain", "asset_type"],
+            [["PARIS", "parent-1", "Duplicate", "equipment", "equipment"]],
+        ),
+        dry_run=False,
+    )
+    assert duplicate.status_code == 422
+    assert env.db.scalar(select(Asset).where(Asset.code == "PARENT-1")).version == 1
+
+
+def test_import_rejects_normalized_duplicates_and_parent_cycles(env: Environment) -> None:
+    duplicate = upload(
+        env,
+        "duplicates.xlsx",
+        table_bytes(
+            ["site_code", "code", "name", "domain", "asset_type"],
+            [
+                ["PARIS", "eq-case", "First", "equipment", "equipment"],
+                ["PARIS", "EQ-CASE", "Second", "equipment", "equipment"],
+            ],
+        ),
+        dry_run=False,
+    )
+    assert duplicate.status_code == 422
+    assert "Duplicate code" in str(duplicate.json()["detail"])
+    cycle = upload(
+        env,
+        "cycle.xlsx",
+        table_bytes(
+            ["site_code", "code", "name", "domain", "asset_type", "parent_code"],
+            [
+                ["PARIS", "CYCLE-A", "A", "equipment", "equipment", "CYCLE-B"],
+                ["PARIS", "CYCLE-B", "B", "equipment", "equipment", "CYCLE-A"],
+            ],
+        ),
+        dry_run=False,
+    )
+    assert cycle.status_code == 422
+    assert "Parent cycle detected" in str(cycle.json()["detail"])
+    assert env.db.scalar(select(Asset).where(Asset.code == "CYCLE-A")) is None
+
+
+def test_unexpected_import_failure_is_recorded(env: Environment, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_import(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("sensitive database detail")
+
+    monkeypatch.setattr("app.routers.imports.apply_asset_rows", fail_import)
+    with pytest.raises(RuntimeError, match="Import execution failed"):
+        upload(env, "assets.xlsx", workbook_bytes(), dry_run=False)
+    env.db.expire_all()
+    batch = env.db.scalars(select(ImportBatch).order_by(ImportBatch.created_at.desc())).first()
+    assert batch is not None
+    assert batch.status == "failed"
+    assert batch.error_count == 1
+    assert "sensitive database detail" not in str(batch.report)

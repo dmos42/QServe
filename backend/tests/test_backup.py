@@ -9,6 +9,7 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Asset, BackupRecord
+from app.services import backup as backup_service
 from app.services.signing import get_signing_service
 from tests.conftest import Environment, create_asset, create_running_protocol
 
@@ -53,6 +54,10 @@ def test_signed_backup_and_end_of_life_archive(env: Environment) -> None:
         assert "export/protocols.json" in archive.namelist()
         users = archive.read("export/users.json")
         assert b"password_hash" not in users
+        assert b"mfa_secret" not in users
+        assert b"mfa_recovery_hashes" not in users
+        assert "export/workflow_definitions.json" in archive.namelist()
+        assert "export/workflow_tasks.json" in archive.namelist()
         assert "export/auth_sessions.json" not in archive.namelist()
     listing = env.client.get("/api/admin/backups", headers=env.headers("admin"))
     assert listing.status_code == 200
@@ -82,12 +87,22 @@ def test_restore_rejects_manifest_tampering(
     env.db.expire_all()
     failed = env.db.scalars(select(BackupRecord).where(BackupRecord.status == "failed")).first()
     assert failed is not None
+    assert failed.storage_uri is None
+    unavailable = env.client.get(
+        f"/api/admin/backups/{failed.id}/content", headers=env.headers("admin")
+    )
+    assert unavailable.status_code == 409
 
 
 def test_sqlite_restore_recovers_previous_value(
     env: Environment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     asset = create_asset(env, code="EQ-RESTORE")
+    settings = get_settings()
+    attachments = settings.storage_path / "attachments"
+    attachments.mkdir(parents=True, exist_ok=True)
+    stored_file = attachments / "evidence.txt"
+    stored_file.write_text("before backup", encoding="utf-8")
     created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
     assert created.status_code == 201, created.text
     content = download(env, created.json()["id"])
@@ -97,6 +112,10 @@ def test_sqlite_restore_recovers_previous_value(
     stored.name = "Changed after backup"
     env.db.commit()
     env.db.close()
+    stored_file.write_text("after backup", encoding="utf-8")
+    extra = settings.storage_path / "raw-data" / "extra.jsonl"
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_text("new data", encoding="utf-8")
     monkeypatch.setattr(get_settings(), "maintenance_mode", True)
     response = restore(env, content, created.json()["sha256"])
     assert response.status_code == 201, response.text
@@ -104,3 +123,67 @@ def test_sqlite_restore_recovers_previous_value(
         restored = session.scalar(select(Asset).where(Asset.code == "EQ-RESTORE"))
         assert restored is not None
         assert restored.name == asset["name"]
+    assert stored_file.read_text(encoding="utf-8") == "before backup"
+    assert not extra.exists()
+
+
+def test_restore_rolls_back_database_and_storage_on_failure(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_asset(env, code="EQ-ROLLBACK")
+    settings = get_settings()
+    attachments = settings.storage_path / "attachments"
+    attachments.mkdir(parents=True, exist_ok=True)
+    stored_file = attachments / "evidence.txt"
+    stored_file.write_text("before backup", encoding="utf-8")
+    created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
+    content = download(env, created.json()["id"])
+    stored = env.db.scalar(select(Asset).where(Asset.code == "EQ-ROLLBACK"))
+    assert stored is not None
+    stored.name = "State before failed restore"
+    env.db.commit()
+    env.db.close()
+    stored_file.write_text("state before failed restore", encoding="utf-8")
+    monkeypatch.setattr(settings, "maintenance_mode", True)
+    real_restore = backup_service.restore_database
+    calls = 0
+
+    def fail_first_restore(settings: object, snapshot: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("Simulated restore interruption")
+        real_restore(settings, snapshot)
+
+    monkeypatch.setattr(backup_service, "restore_database", fail_first_restore)
+    response = restore(env, content, created.json()["sha256"])
+    assert response.status_code == 422
+    assert calls == 2
+    assert stored_file.read_text(encoding="utf-8") == "state before failed restore"
+    with SessionLocal() as session:
+        asset = session.scalar(select(Asset).where(Asset.code == "EQ-ROLLBACK"))
+        assert asset is not None
+        assert asset.name == "State before failed restore"
+        failed = session.scalars(
+            select(BackupRecord).where(BackupRecord.status == "failed")
+        ).first()
+        assert failed is not None
+        assert failed.storage_uri is None
+
+
+def test_restore_rejects_files_missing_from_signed_manifest(
+    env: Environment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_asset(env, code="EQ-EXTRA")
+    created = env.client.post("/api/admin/backups", headers=env.headers("admin"))
+    content = download(env, created.json()["id"])
+    source = zipfile.ZipFile(io.BytesIO(content))
+    output = io.BytesIO()
+    with source, zipfile.ZipFile(output, "w") as target:
+        for info in source.infolist():
+            target.writestr(info, source.read(info.filename))
+        target.writestr("unexpected.txt", "not covered by the manifest")
+    tampered = output.getvalue()
+    monkeypatch.setattr(get_settings(), "maintenance_mode", True)
+    response = restore(env, tampered, hashlib.sha256(tampered).hexdigest())
+    assert response.status_code == 422

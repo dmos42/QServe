@@ -312,6 +312,14 @@ async def create_import(
             raise HTTPException(status_code=422, detail=report) from exc
         batch = require_batch(db, batch_id)
         return import_payload(batch)
+    except Exception as exc:
+        report = {
+            "errors": [{"error": "Unexpected import failure"}],
+            "source_sha256": sha256,
+            "dry_run": dry_run,
+        }
+        fail_batch(db, batch_id, context, "failed", report)
+        raise RuntimeError("Import execution failed") from exc
 
 
 @router.get("")

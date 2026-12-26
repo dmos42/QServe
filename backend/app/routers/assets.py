@@ -14,6 +14,7 @@ from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import Asset, Site, utcnow
 from app.routers.common import can
 from app.schemas import AssetCreate, AssetUpdate, SiteCreate, asset_payload
+from app.services.scopes import permission_scope, requested_scope
 
 router = APIRouter(prefix="/api", tags=["assets"])
 
@@ -60,9 +61,11 @@ def list_assets(
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
     authorize(context, "asset.read", site_id, domain)
-    statement = select(Asset).where(Asset.site_id == site_id, Asset.deleted_at.is_(None))
-    if domain:
-        statement = statement.where(Asset.domain == domain)
+    statement = select(Asset).where(
+        Asset.deleted_at.is_(None),
+        permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
+        *requested_scope(site_id, domain, Asset.site_id, Asset.domain),
+    )
     if asset_type:
         statement = statement.where(Asset.asset_type == asset_type)
     if parent_id:

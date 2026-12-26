@@ -5,8 +5,8 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, joinedload
 
 from app.audit import record_audit
 from app.config import get_settings
@@ -29,14 +29,14 @@ from app.routers.attachments import attachment_payload
 from app.routers.common import can, get_protocol
 from app.routers.protocols import deviation_payload
 from app.schemas import asset_payload, protocol_payload
-from app.security import as_utc
 from app.services.execution import result_payload
 from app.services.notifications import (
     dispatch_pending,
     notification_payload,
-    notify_requalification,
+    notify_requalification_batch,
 )
 from app.services.reports import report_payload
+from app.services.scopes import permission_scope, requested_scope
 from app.services.signatures import signature_payload
 
 router = APIRouter(prefix="/api", tags=["operations"])
@@ -78,16 +78,15 @@ def search(
     assets = db.scalars(
         select(Asset)
         .where(
-            Asset.deleted_at.is_(None), or_(Asset.code.ilike(pattern), Asset.name.ilike(pattern))
+            Asset.deleted_at.is_(None),
+            or_(Asset.code.ilike(pattern), Asset.name.ilike(pattern)),
+            permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
+            *requested_scope(site_id, domain, Asset.site_id, Asset.domain),
         )
         .order_by(Asset.code)
         .limit(100)
     ).all()
     for asset in assets:
-        if site_id is not None and asset.site_id != site_id:
-            continue
-        if domain is not None and asset.domain != domain:
-            continue
         if can(context, "asset.read", asset.site_id, asset.domain):
             results.append(
                 {
@@ -106,16 +105,14 @@ def search(
                 Protocol.code.ilike(pattern),
                 Protocol.domain.ilike(pattern),
                 Protocol.status.ilike(pattern),
-            )
+            ),
+            permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+            *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
         )
         .order_by(Protocol.updated_at.desc())
         .limit(100)
     ).all()
     for protocol in protocols:
-        if site_id is not None and protocol.site_id != site_id:
-            continue
-        if domain is not None and protocol.domain != domain:
-            continue
         if can(context, "protocol.read", protocol.site_id, protocol.domain):
             results.append(
                 {
@@ -129,18 +126,18 @@ def search(
             )
     deviations = db.scalars(
         select(Deviation)
-        .where(Deviation.description.ilike(pattern))
+        .join(Protocol, Deviation.protocol_id == Protocol.id)
+        .options(joinedload(Deviation.protocol))
+        .where(
+            Deviation.description.ilike(pattern),
+            permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+            *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
+        )
         .order_by(Deviation.created_at.desc())
         .limit(100)
     ).all()
     for deviation in deviations:
-        deviation_protocol = db.get(Protocol, deviation.protocol_id)
-        if deviation_protocol is None:
-            continue
-        if site_id is not None and deviation_protocol.site_id != site_id:
-            continue
-        if domain is not None and deviation_protocol.domain != domain:
-            continue
+        deviation_protocol = deviation.protocol
         if can(context, "protocol.read", deviation_protocol.site_id, deviation_protocol.domain):
             results.append(
                 {
@@ -232,59 +229,95 @@ def inspection_protocol(
 
 
 def dashboard_data(
-    db: Session, context: AuthContext, site_id: UUID | None, domain: str | None, days: int
+    db: Session,
+    context: AuthContext,
+    site_id: UUID | None,
+    domain: str | None,
+    days: int,
+    limit: int | None = 100,
 ) -> dict[str, Any]:
     now = utcnow()
     warning = now + timedelta(days=days)
-    assets = db.scalars(select(Asset).where(Asset.deleted_at.is_(None))).all()
-    visible_assets = [
-        asset
-        for asset in assets
-        if (site_id is None or asset.site_id == site_id)
-        and (domain is None or asset.domain == domain)
-        and can(context, "asset.read", asset.site_id, asset.domain)
+    asset_filters = [
+        Asset.deleted_at.is_(None),
+        permission_scope(context, "asset.read", Asset.site_id, Asset.domain),
+        *requested_scope(site_id, domain, Asset.site_id, Asset.domain),
     ]
-    protocols = db.scalars(select(Protocol)).all()
-    visible_protocols = [
-        protocol
-        for protocol in protocols
-        if (site_id is None or protocol.site_id == site_id)
-        and (domain is None or protocol.domain == domain)
-        and can(context, "protocol.read", protocol.site_id, protocol.domain)
+    protocol_filters = [
+        permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+        *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
     ]
-    deviations = db.scalars(select(Deviation).where(Deviation.status == DeviationStatus.OPEN)).all()
-    visible_protocol_ids = {protocol.id for protocol in visible_protocols}
-    visible_deviations = []
-    for deviation in deviations:
-        if deviation.protocol_id in visible_protocol_ids:
-            visible_deviations.append(deviation)
-    status_counts: dict[str, int] = {}
-    for protocol in visible_protocols:
-        status_counts[str(protocol.status)] = status_counts.get(str(protocol.status), 0) + 1
-    requalification = [
-        asset
-        for asset in visible_assets
-        if asset.qualification_due_at is not None and as_utc(asset.qualification_due_at) <= warning
+    deviation_filters = [
+        Deviation.status == DeviationStatus.OPEN,
+        permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+        *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
     ]
-    calibration = [
-        asset
-        for asset in visible_assets
-        if asset.calibration_valid_until is not None
-        and as_utc(asset.calibration_valid_until) <= warning
+    requalification_filters = [
+        *asset_filters,
+        Asset.qualification_due_at.is_not(None),
+        Asset.qualification_due_at <= warning,
     ]
+    calibration_filters = [
+        *asset_filters,
+        Asset.calibration_valid_until.is_not(None),
+        Asset.calibration_valid_until <= warning,
+    ]
+    asset_count = int(db.scalar(select(func.count()).select_from(Asset).where(*asset_filters)) or 0)
+    protocol_count = int(
+        db.scalar(select(func.count()).select_from(Protocol).where(*protocol_filters)) or 0
+    )
+    deviation_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Deviation)
+            .join(Protocol, Deviation.protocol_id == Protocol.id)
+            .where(*deviation_filters)
+        )
+        or 0
+    )
+    requalification_count = int(
+        db.scalar(select(func.count()).select_from(Asset).where(*requalification_filters)) or 0
+    )
+    calibration_count = int(
+        db.scalar(select(func.count()).select_from(Asset).where(*calibration_filters)) or 0
+    )
+    status_rows = db.execute(
+        select(Protocol.status, func.count())
+        .where(*protocol_filters)
+        .group_by(Protocol.status)
+    ).all()
+    requalification_statement = select(Asset).where(*requalification_filters).order_by(
+        Asset.qualification_due_at, Asset.code
+    )
+    calibration_statement = select(Asset).where(*calibration_filters).order_by(
+        Asset.calibration_valid_until, Asset.code
+    )
+    deviation_statement = (
+        select(Deviation)
+        .join(Protocol, Deviation.protocol_id == Protocol.id)
+        .where(*deviation_filters)
+        .order_by(Deviation.created_at.desc())
+    )
+    if limit is not None:
+        requalification_statement = requalification_statement.limit(limit)
+        calibration_statement = calibration_statement.limit(limit)
+        deviation_statement = deviation_statement.limit(limit)
+    requalification = db.scalars(requalification_statement).all()
+    calibration = db.scalars(calibration_statement).all()
+    deviations = db.scalars(deviation_statement).all()
     return {
         "generated_at": now.isoformat(),
         "counts": {
-            "assets": len(visible_assets),
-            "protocols": len(visible_protocols),
-            "open_deviations": len(visible_deviations),
-            "requalification_due": len(requalification),
-            "calibration_due": len(calibration),
-            "by_status": status_counts,
+            "assets": asset_count,
+            "protocols": protocol_count,
+            "open_deviations": deviation_count,
+            "requalification_due": requalification_count,
+            "calibration_due": calibration_count,
+            "by_status": {str(status): int(count) for status, count in status_rows},
         },
         "requalification": [asset_payload(asset) for asset in requalification],
         "calibration": [asset_payload(asset) for asset in calibration],
-        "open_deviations": [deviation_payload(item) for item in visible_deviations],
+        "open_deviations": [deviation_payload(item) for item in deviations],
     }
 
 
@@ -293,13 +326,14 @@ def dashboard(
     site_id: UUID | None = None,
     domain: str | None = Query(default=None, max_length=80),
     days: int = Query(default=30, ge=0, le=365),
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize_any(context, "search.read")
     if site_id is not None:
         authorize(context, "search.read", site_id, domain)
-    result = dashboard_data(db, context, site_id, domain, days)
+    result = dashboard_data(db, context, site_id, domain, days, limit)
     record_audit(
         db,
         "dashboard.consulted",
@@ -318,13 +352,14 @@ def requalification(
     site_id: UUID | None = None,
     domain: str | None = Query(default=None, max_length=80),
     days: int = Query(default=30, ge=0, le=365),
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     authorize_any(context, "search.read")
     if site_id is not None:
         authorize(context, "search.read", site_id, domain)
-    result = dashboard_data(db, context, site_id, domain, days)
+    result = dashboard_data(db, context, site_id, domain, days, limit)
     return {
         "requalification": result["requalification"],
         "calibration": result["calibration"],
@@ -343,11 +378,25 @@ def evaluate_requalification(
     authorize_any(context, "notification.create")
     if site_id is not None:
         authorize(context, "notification.create", site_id, domain)
-    result = dashboard_data(db, context, site_id, domain, days)
-    assets = db.scalars(select(Asset).where(Asset.deleted_at.is_(None))).all()
+    result = dashboard_data(db, context, site_id, domain, days, limit=None)
+    due_ids = {
+        UUID(payload["id"])
+        for kind in ("requalification", "calibration")
+        for payload in result[kind]
+    }
+    ordered_ids = sorted(due_ids, key=str)
+    assets: list[Asset] = []
+    for offset in range(0, len(ordered_ids), 500):
+        assets.extend(
+            db.scalars(
+                select(Asset).where(
+                    Asset.id.in_(ordered_ids[offset : offset + 500]),
+                    Asset.deleted_at.is_(None),
+                )
+            ).all()
+        )
     by_id = {str(asset.id): asset for asset in assets}
-    known_ids = set(db.scalars(select(Notification.id)).all())
-    created = 0
+    entries: list[tuple[Asset, str, object]] = []
     for kind in ("requalification", "calibration"):
         for payload in result[kind]:
             asset = by_id.get(payload["id"])
@@ -358,9 +407,8 @@ def evaluate_requalification(
                 if kind == "requalification"
                 else asset.calibration_valid_until
             )
-            notifications = notify_requalification(db, asset, kind, due)
-            created += sum(1 for item in notifications if item.id not in known_ids)
-            known_ids.update(item.id for item in notifications)
+            entries.append((asset, kind, due))
+    created = len(notify_requalification_batch(db, entries))
     record_audit(
         db,
         "requalification.evaluated",

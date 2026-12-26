@@ -587,7 +587,7 @@ class BackupRecord(Base):
     kind: Mapped[str] = mapped_column(String(40), index=True)
     filename: Mapped[str] = mapped_column(String(255))
     sha256: Mapped[str] = mapped_column(String(64), index=True)
-    storage_uri: Mapped[str] = mapped_column(Text)
+    storage_uri: Mapped[str | None] = mapped_column(Text, nullable=True)
     size_bytes: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(30), default="completed")
     details: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)

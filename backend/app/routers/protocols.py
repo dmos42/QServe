@@ -11,7 +11,7 @@ from app.audit import record_audit
 from app.canonical import hash_value
 from app.config import get_settings
 from app.db import get_db
-from app.dependencies import AuthContext, authorize, get_auth_context
+from app.dependencies import AuthContext, authorize, authorize_any, get_auth_context
 from app.models import (
     Asset,
     DocumentTemplate,
@@ -36,6 +36,7 @@ from app.schemas import (
 )
 from app.security import as_utc
 from app.services.execution import create_result, latest_result, result_payload
+from app.services.scopes import permission_scope, requested_scope
 from app.services.signatures import create_signature, signature_payload
 from app.services.signing import get_signing_service
 from app.services.workflow import change_status
@@ -117,11 +118,16 @@ def list_protocols(
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
 ) -> list[dict[str, Any]]:
-    statement = select(Protocol).order_by(Protocol.updated_at.desc()).limit(500)
-    if site_id:
-        statement = statement.where(Protocol.site_id == site_id)
-    if domain:
-        statement = statement.where(Protocol.domain == domain)
+    authorize_any(context, "protocol.read")
+    statement = (
+        select(Protocol)
+        .where(
+            permission_scope(context, "protocol.read", Protocol.site_id, Protocol.domain),
+            *requested_scope(site_id, domain, Protocol.site_id, Protocol.domain),
+        )
+        .order_by(Protocol.updated_at.desc())
+        .limit(500)
+    )
     if status:
         statement = statement.where(Protocol.status == status)
     if asset_id:

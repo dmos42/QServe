@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import smtplib
 import ssl
+from collections.abc import Sequence
 from email.message import EmailMessage
 from typing import Any
 from uuid import UUID
@@ -129,6 +130,72 @@ def notify_requalification(db: Session, asset: Asset, kind: str, due_at: Any) ->
         },
         f"asset:{asset.id}:{kind}:{due}",
     )
+
+
+def notify_requalification_batch(
+    db: Session,
+    entries: Sequence[tuple[Asset, str, Any]],
+    batch_size: int = 50,
+) -> list[Notification]:
+    users = (
+        db.scalars(select(User).options(joinedload(User.roles).joinedload(UserRole.role)))
+        .unique()
+        .all()
+    )
+    recipients = [user for user in users if user_can_authenticate(user)]
+    created: list[Notification] = []
+    for offset in range(0, len(entries), batch_size):
+        candidates: list[tuple[User, str, str, str, str]] = []
+        candidate_keys: set[str] = set()
+        for asset, kind, due_at in entries[offset : offset + batch_size]:
+            due = due_at.isoformat() if hasattr(due_at, "isoformat") else str(due_at)
+            for user in recipients:
+                if not user_has_permission(user, "asset.read", asset.site_id, asset.domain):
+                    continue
+                key = dedupe(f"{kind}:asset:{asset.id}:{kind}:{due}:{user.id}")
+                if key in candidate_keys:
+                    continue
+                candidate_keys.add(key)
+                title = localized(
+                    {
+                        "fr": "Échéance de qualification ou d’étalonnage",
+                        "en": "Qualification or calibration due date",
+                    },
+                    user.language,
+                )
+                body = localized(
+                    {
+                        "fr": f"{asset.code} — {asset.name}: échéance {due}.",
+                        "en": f"{asset.code} — {asset.name}: due date {due}.",
+                    },
+                    user.language,
+                )
+                candidates.append((user, kind, title, body, key))
+        existing_keys: set[str] = set()
+        keys = sorted(candidate_keys)
+        for key_offset in range(0, len(keys), 500):
+            rows = db.scalars(
+                select(Notification.dedupe_key).where(
+                    Notification.dedupe_key.is_not(None),
+                    Notification.dedupe_key.in_(keys[key_offset : key_offset + 500]),
+                )
+            ).all()
+            existing_keys.update(str(key) for key in rows if key is not None)
+        for user, kind, title, body, key in candidates:
+            if key in existing_keys:
+                continue
+            item = Notification(
+                user_id=user.id,
+                kind=kind,
+                title=title,
+                body=body,
+                dedupe_key=key,
+            )
+            db.add(item)
+            created.append(item)
+            existing_keys.add(key)
+        db.flush()
+    return created
 
 
 def send_smtp(settings: Settings, user: User, item: Notification) -> None:

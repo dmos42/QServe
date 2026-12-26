@@ -35,6 +35,8 @@ EXPORT_TABLES = (
     "sites",
     "assets",
     "document_templates",
+    "workflow_definitions",
+    "workflow_tasks",
     "protocols",
     "protocol_results",
     "attachments",
@@ -51,8 +53,15 @@ EXPORT_TABLES = (
     "reports",
     "import_batches",
     "notifications",
+    "backup_records",
 )
-SENSITIVE_COLUMNS = {"password_hash", "access_token_hash", "refresh_token_hash"}
+SENSITIVE_COLUMNS = {
+    "password_hash",
+    "access_token_hash",
+    "refresh_token_hash",
+    "mfa_secret",
+    "mfa_recovery_hashes",
+}
 
 
 def file_sha256(path: Path) -> str:
@@ -61,6 +70,15 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def fsync_directory(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def backup_payload(item: BackupRecord) -> dict[str, Any]:
@@ -154,6 +172,7 @@ def restore_database(settings: Settings, snapshot: Path) -> None:
                 source.flush()
                 os.fsync(source.fileno())
             os.replace(temporary, target)
+            fsync_directory(target.parent)
         finally:
             engine.dispose()
             if temporary.exists():
@@ -257,6 +276,7 @@ def create_backup(db: Session, context: AuthContext, kind: str = "backup") -> Ba
                 raise RuntimeError("Existing backup integrity failure")
         else:
             os.replace(archive, destination)
+            fsync_directory(destination.parent)
         item = BackupRecord(
             kind=kind,
             filename=f"qserve-{kind}-{utcnow().strftime('%Y%m%dT%H%M%SZ')}.zip",
@@ -306,8 +326,11 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
             raise ValueError("Archive exceeds safety limits")
         for info in infos:
             safe_archive_name(info.filename)
-            if info.external_attr >> 16 & 0o170000 == 0o120000:
-                raise ValueError("Archive links are forbidden")
+            file_type = info.external_attr >> 16 & 0o170000
+            if file_type not in {0, 0o040000, 0o100000}:
+                raise ValueError("Archive links and special files are forbidden")
+            if info.flag_bits & 0x1:
+                raise ValueError("Encrypted archives are forbidden")
         try:
             manifest = json.loads(source.read("manifest.json"))
             signature = source.read("manifest.signature").decode("ascii")
@@ -337,11 +360,24 @@ def verify_archive(archive: Path, destination: Path, settings: Settings) -> dict
                     digest.update(chunk)
             if digest.hexdigest() != metadata["sha256"]:
                 raise ValueError("Backup file hash mismatch")
+        expected_files = set(files) | {"manifest.json", "manifest.signature"}
+        actual_files = {info.filename for info in infos if not info.is_dir()}
+        if actual_files != expected_files:
+            raise ValueError("Archive content does not match its manifest")
+        database_file = manifest.get("database_file")
+        if not isinstance(database_file, str) or database_file not in files:
+            raise ValueError("Invalid database file manifest")
+        safe_archive_name(database_file)
         for info in infos:
             target = destination.joinpath(*safe_archive_name(info.filename).parts)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with source.open(info) as stream, target.open("xb") as output:
                 shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fsync(output.fileno())
     return manifest
 
 
@@ -354,12 +390,64 @@ def restore_storage(settings: Settings, content: Path, manifest: dict[str, Any])
             raise ValueError("Invalid storage state")
         source = content / "storage" / name
         target = settings.storage_path / name
-        if state[name] and not source.is_dir():
-            raise ValueError("Storage directory is missing")
-        if target.exists():
-            shutil.rmtree(target)
-        if state[name]:
-            shutil.copytree(source, target)
+        if state[name] and (not source.is_dir() or source.is_symlink()):
+            raise ValueError("Storage directory is missing or unsafe")
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            raise ValueError("Storage target is unsafe")
+    settings.storage_path.mkdir(parents=True, exist_ok=True)
+    (settings.storage_path / "tmp").mkdir(parents=True, exist_ok=True)
+    transaction = Path(
+        tempfile.mkdtemp(prefix="qserve-storage-", dir=settings.storage_path / "tmp")
+    )
+    staged = transaction / "staged"
+    previous = transaction / "previous"
+    staged.mkdir()
+    previous.mkdir()
+    moved: list[str] = []
+    installed: list[str] = []
+    try:
+        for name in STORAGE_DIRECTORIES:
+            if state[name]:
+                shutil.copytree(content / "storage" / name, staged / name)
+        for name in STORAGE_DIRECTORIES:
+            target = settings.storage_path / name
+            if target.exists():
+                os.replace(target, previous / name)
+                moved.append(name)
+            if state[name]:
+                os.replace(staged / name, target)
+                installed.append(name)
+            fsync_directory(settings.storage_path)
+    except Exception as exc:
+        rollback_errors: list[OSError] = []
+        for name in reversed(STORAGE_DIRECTORIES):
+            target = settings.storage_path / name
+            saved = previous / name
+            try:
+                if name in installed and target.exists():
+                    shutil.rmtree(target)
+                if name in moved and saved.exists():
+                    os.replace(saved, target)
+                fsync_directory(settings.storage_path)
+            except OSError as rollback_error:
+                rollback_errors.append(rollback_error)
+        if rollback_errors:
+            raise RuntimeError("Storage rollback failed") from exc
+        raise
+    finally:
+        shutil.rmtree(transaction, ignore_errors=True)
+
+
+def capture_storage(settings: Settings, content: Path) -> dict[str, Any]:
+    state: dict[str, bool] = {}
+    for name in STORAGE_DIRECTORIES:
+        source = settings.storage_path / name
+        state[name] = source.exists()
+        if source.is_symlink() or (source.exists() and not source.is_dir()):
+            raise RuntimeError("Storage source is unsafe")
+        if source.exists():
+            shutil.copytree(source, content / "storage" / name)
+    return {"storage": state}
 
 
 def restore_backup(
@@ -376,35 +464,61 @@ def restore_backup(
     with tempfile.TemporaryDirectory(
         prefix="qserve-restore-", dir=settings.storage_path / "tmp"
     ) as temporary_name:
-        content = Path(temporary_name) / "content"
+        temporary = Path(temporary_name)
+        content = temporary / "content"
         manifest = verify_archive(archive, content, settings)
-        snapshot = content / str(manifest.get("database_file", ""))
+        database_file = manifest["database_file"]
+        snapshot = content.joinpath(*safe_archive_name(database_file).parts)
         if not snapshot.is_file():
             raise ValueError("Database snapshot is missing")
         db.rollback()
-        restore_database(settings, snapshot)
-        restore_storage(settings, content, manifest)
-    item = BackupRecord(
-        kind="restore",
-        filename=archive.name,
-        sha256=sha256,
-        storage_uri=str(archive),
-        size_bytes=archive.stat().st_size,
-        status="completed",
-        details={"reason": reason, "manifest": manifest},
-        created_by=context.user.id,
-    )
-    db.add(item)
-    db.flush()
-    record_audit(
-        db,
-        "restore.completed",
-        "backup",
-        item.id,
-        context.user.id,
-        new_value=backup_payload(item),
-        reason=reason,
-        request_id=context.request_id,
-    )
-    db.commit()
-    return item
+        rollback = temporary / "rollback"
+        rollback.mkdir()
+        rollback_snapshot = rollback / "database.snapshot"
+        database_snapshot(settings, rollback_snapshot)
+        rollback_content = rollback / "content"
+        rollback_manifest = capture_storage(settings, rollback_content)
+        database_started = False
+        try:
+            restore_storage(settings, content, manifest)
+            database_started = True
+            restore_database(settings, snapshot)
+            item = BackupRecord(
+                kind="restore",
+                filename=archive.name,
+                sha256=sha256,
+                storage_uri=None,
+                size_bytes=archive.stat().st_size,
+                status="completed",
+                details={"reason": reason, "manifest": manifest},
+                created_by=context.user.id,
+            )
+            db.add(item)
+            db.flush()
+            record_audit(
+                db,
+                "restore.completed",
+                "backup",
+                item.id,
+                context.user.id,
+                new_value=backup_payload(item),
+                reason=reason,
+                request_id=context.request_id,
+            )
+            db.commit()
+            return item
+        except Exception as exc:
+            db.rollback()
+            rollback_errors: list[Exception] = []
+            if database_started:
+                try:
+                    restore_database(settings, rollback_snapshot)
+                except Exception as rollback_error:
+                    rollback_errors.append(rollback_error)
+            try:
+                restore_storage(settings, rollback_content, rollback_manifest)
+            except Exception as rollback_error:
+                rollback_errors.append(rollback_error)
+            if rollback_errors:
+                raise RuntimeError("Restore and rollback failed") from exc
+            raise
