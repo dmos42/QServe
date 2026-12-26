@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      QSERVE_ENVIRONMENT: testing
+      QSERVE_SIGNING_PRIVATE_KEY: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+      QSERVE_TEST_POSTGRESQL_URL: postgresql+psycopg://qserve:postgres@127.0.0.1:5432/qserve
+    services:
+      postgresql:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: qserve
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: qserve
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qserve -d qserve"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.13
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: uv sync --project backend --frozen --extra dev
+      - working-directory: backend
+        run: uv run --frozen ruff check app tests migrations loadtest --output-format concise
+      - working-directory: backend
+        run: uv run --frozen mypy --config-file pyproject.toml app --no-error-summary
+      - working-directory: backend
+        run: uv run --frozen pytest
+      - working-directory: backend
+        run: uv run --frozen pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci
+      - working-directory: frontend
+        run: npm run typecheck
+      - working-directory: frontend
+        run: npm run test:run
+      - working-directory: frontend
+        run: npm run build
+      - working-directory: frontend
+        run: npm audit --audit-level=moderate
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: 0.13.13
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: uv sync --project backend --frozen --extra dev
+      - working-directory: frontend
+        run: npm ci
+      - working-directory: frontend
+        run: npx playwright install --with-deps chromium firefox webkit
+      - run: echo "PYTHON_BIN=$GITHUB_WORKSPACE/backend/.venv/bin/python" >> "$GITHUB_ENV"
+      - working-directory: frontend
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-results
+          path: frontend/test-results
+          if-no-files-found: ignore
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          api-level: 36
+          target-arch: x86_64
+          accept-licenses: true
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: npm ci
+      - working-directory: frontend
+        run: npm run build
+      - working-directory: frontend
+        run: npx cap sync android
+      - working-directory: frontend/android
+        run: ./gradlew assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qserve-android-unsigned
+          path: frontend/android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
