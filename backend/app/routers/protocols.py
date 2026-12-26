@@ -407,4 +407,5 @@ def create_offline_package(
             "key_id": signer.key_id(),
             "value": signer.public_key_base64(),
         },
+        "public_keys": signer.verification_public_keys(),
     }

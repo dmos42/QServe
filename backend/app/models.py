@@ -516,6 +516,15 @@ class DeviceChain(Base):
     last_event_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
 
 
+class RateLimitBucket(Base):
+    __tablename__ = "rate_limit_buckets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    window_started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    count: Mapped[int] = mapped_column(default=0)
+
+
 class Report(Base):
     __tablename__ = "reports"
     __table_args__ = (

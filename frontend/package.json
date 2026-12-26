@@ -13,9 +13,9 @@
     "typecheck": "tsc -b --pretty false"
   },
   "dependencies": {
-    "@capacitor/android": "^6.2.0",
-    "@capacitor/camera": "^6.1.2",
-    "@capacitor/core": "^6.2.0",
+    "@capacitor/android": "^8.7.2",
+    "@capacitor/camera": "^8.2.10",
+    "@capacitor/core": "^8.7.2",
     "@noble/curves": "^1.8.1",
     "@noble/hashes": "^1.7.1",
     "@zxing/browser": "^0.1.5",
@@ -25,18 +25,24 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@capacitor/cli": "^6.2.0",
+    "@capacitor/cli": "^8.7.2",
     "@playwright/test": "^1.49.1",
     "@testing-library/react": "^16.1.0",
-    "@types/node": "^26.6.12",
+    "@types/node": "^22.20.8",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.3.4",
+    "@vitejs/plugin-react": "^6.0.0",
     "fake-indexeddb": "^6.2.9",
-    "jsdom": "^25.0.1",
-    "typescript": "~5.7.2",
-    "vite": "^6.0.5",
-    "vite-plugin-pwa": "^0.21.1",
-    "vitest": "^2.1.8"
+    "jsdom": "^31.3.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6",
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "workbox-build": {
+      "glob": "15.0.15",
+      "minimatch": "11.0.27"
+    }
   }
 }

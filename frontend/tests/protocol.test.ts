@@ -149,4 +149,26 @@ describe('offline protocol workflow', () => {
     await synchronize(session, db);
     expect((await db.outbox.toArray())[0].status).toBe('conflict');
   });
+
+  it('verifies old packages only with a trusted key ring entry', async () => {
+    const oldPrivate = Uint8Array.from({ length: 32 }, (_, index) => index + 32);
+    const oldPublic: PublicKey = {
+      algorithm: 'Ed25519',
+      key_id: publicKeyId(bytesToBase64(ed25519.getPublicKey(oldPrivate))),
+      value: bytesToBase64(ed25519.getPublicKey(oldPrivate)),
+    };
+    const oldPackage: SignedPackage = {
+      ...signedPackage,
+      payload: { ...signedPackage.payload, key_id: oldPublic.key_id },
+      public_key: oldPublic,
+      signature: '',
+    };
+    oldPackage.signature = bytesToBase64(ed25519.sign(new TextEncoder().encode(canonicalize(oldPackage.payload as never)), oldPrivate));
+    session.publicKeys = [publicKey, oldPublic];
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(oldPackage, 201)));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(downloadProtocol(session, db, protocol.id)).resolves.toMatchObject({ payload: { key_id: oldPublic.key_id } });
+    session.publicKeys = [publicKey];
+    await expect(downloadProtocol(session, db, protocol.id)).rejects.toThrow('Unknown signing key');
+  });
 });

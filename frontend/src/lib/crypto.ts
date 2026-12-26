@@ -6,10 +6,14 @@ import { canonicalize } from './canonical';
 
 export const VAULT_ITERATIONS = 600_000;
 
-export function randomBytes(length: number): Uint8Array {
-  const value = new Uint8Array(length);
+export function randomBytes(length: number): Uint8Array<ArrayBuffer> {
+  const value = new Uint8Array(new ArrayBuffer(length));
   crypto.getRandomValues(value);
   return value;
+}
+
+function bufferSource(value: Uint8Array): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(value);
 }
 
 export function bytesToBase64(value: Uint8Array): string {
@@ -20,7 +24,7 @@ export function bytesToBase64(value: Uint8Array): string {
   return btoa(binary);
 }
 
-export function base64ToBytes(value: string): Uint8Array {
+export function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
   const binary = atob(value);
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
@@ -28,7 +32,7 @@ export function base64ToBytes(value: string): Uint8Array {
 export async function deriveVaultKey(password: string, salt: string, iterations = VAULT_ITERATIONS): Promise<CryptoKey> {
   const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', hash: 'SHA-256', salt: base64ToBytes(salt), iterations },
+    { name: 'PBKDF2', hash: 'SHA-256', salt: bufferSource(base64ToBytes(salt)), iterations },
     material,
     { name: 'AES-GCM', length: 256 },
     false,
@@ -38,16 +42,16 @@ export async function deriveVaultKey(password: string, salt: string, iterations 
 
 export async function encryptBytes(key: CryptoKey, value: Uint8Array): Promise<EncryptedPayload> {
   const iv = randomBytes(12);
-  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, value);
+  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bufferSource(value));
   return { version: 1, iv: bytesToBase64(iv), data: bytesToBase64(new Uint8Array(encrypted)) };
 }
 
 export async function decryptBytes(key: CryptoKey, payload: EncryptedPayload): Promise<Uint8Array> {
   if (payload.version !== 1) throw new Error('Unsupported encryption version');
   const decrypted = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64ToBytes(payload.iv) },
+    { name: 'AES-GCM', iv: bufferSource(base64ToBytes(payload.iv)) },
     key,
-    base64ToBytes(payload.data),
+    bufferSource(base64ToBytes(payload.data)),
   );
   return new Uint8Array(decrypted);
 }

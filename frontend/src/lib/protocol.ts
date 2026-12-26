@@ -20,10 +20,9 @@ function eventBody(event: SyncEvent): Omit<SyncEvent, 'client_hash'> {
 
 function assertPackage(session: SessionManager, signed: SignedPackage, protocolId?: string): void {
   const user = session.requireUser();
-  const publicKey = session.publicKey;
-  if (!publicKey) throw new Error('Missing server public key');
+  const publicKey = session.keyFor(signed.payload.key_id);
   if (!verifySignedPayload(publicKey.value, signed.payload, signed.signature)) throw new Error('Invalid package signature');
-  if (publicKeyId(publicKey.value) !== publicKey.key_id || signed.payload.key_id !== publicKey.key_id || signed.public_key.key_id !== publicKey.key_id) throw new Error('Package key mismatch');
+  if (publicKeyId(publicKey.value) !== publicKey.key_id || signed.public_key.key_id !== publicKey.key_id || signed.public_key.value !== publicKey.value) throw new Error('Package key mismatch');
   if (signed.payload.user_id !== user.id || signed.payload.device_id !== session.deviceId) throw new Error('Package scope mismatch');
   if (Date.parse(signed.payload.expires_at) <= Date.now()) throw new Error('Package expired');
   if (protocolId && signed.payload.protocol.id !== protocolId) throw new Error('Protocol mismatch');
@@ -162,12 +161,11 @@ export async function saveAttachment(session: SessionManager, db: QServeDatabase
 }
 
 function verifyReceipt(session: SessionManager, receipt: SyncReceipt): void {
-  if (!session.publicKey) throw new Error('Missing public key');
-  if (receipt.key_id !== session.publicKey.key_id) throw new Error('Receipt key mismatch');
+  const publicKey = session.keyFor(receipt.key_id);
   const payload = { ...receipt } as Partial<SyncReceipt>;
   delete payload.receipt_signature;
   delete payload.replayed;
-  if (!verifySignedPayload(session.publicKey.value, payload, receipt.receipt_signature)) throw new Error('Invalid receipt signature');
+  if (!verifySignedPayload(publicKey.value, payload, receipt.receipt_signature)) throw new Error('Invalid receipt signature');
 }
 
 async function updateAcceptedResults(session: SessionManager, db: QServeDatabase, records: Array<OutboxRecord & { event: SyncEvent }>, receipt: SyncReceipt): Promise<void> {

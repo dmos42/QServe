@@ -12,6 +12,7 @@ interface VaultRecord {
   encryptedGrant: EncryptedPayload;
   encryptedRefreshToken: EncryptedPayload;
   publicKey: PublicKey;
+  publicKeys?: PublicKey[];
 }
 
 interface PackageRecord {

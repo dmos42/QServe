@@ -105,3 +105,8 @@ def verify_signature_route(
 def public_key() -> dict[str, Any]:
     signer = get_signing_service()
     return {"algorithm": "Ed25519", "key_id": signer.key_id(), "value": signer.public_key_base64()}
+
+
+@router.get("/security/public-keys")
+def public_keys() -> dict[str, Any]:
+    return {"keys": get_signing_service().verification_public_keys()}

@@ -18,6 +18,7 @@ from app.dependencies import AuthContext, authorize, get_auth_context
 from app.models import BackupRecord
 from app.services.backup import backup_payload, file_sha256, restore_backup
 from app.services.backup import create_backup as build_backup
+from app.services.rate_limit import authenticated_rate_limit
 
 router = APIRouter(prefix="/api/admin", tags=["backup"])
 
@@ -80,6 +81,7 @@ async def restore_backup_route(
     reason: str = Form(..., min_length=10, max_length=2000),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     authorize(context, "backup.restore")
     settings = get_settings()

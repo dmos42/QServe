@@ -22,6 +22,7 @@ from app.services.mfa import (
     provisioning_uri,
     verify_mfa,
 )
+from app.services.rate_limit import anonymous_rate_limit
 from app.services.signing import SigningService, get_signing_service
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -82,7 +83,12 @@ def create_session(
 
 
 @router.post("/login")
-def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+def login(
+    payload: LoginRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(anonymous_rate_limit("login")),
+) -> dict[str, Any]:
     from app.config import get_settings
 
     settings = get_settings()
@@ -157,12 +163,16 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             "key_id": signer.key_id(),
             "value": signer.public_key_base64(),
         },
+        "public_keys": signer.verification_public_keys(),
     }
 
 
 @router.post("/refresh")
 def refresh(
-    payload: RefreshRequest, request: Request, db: Session = Depends(get_db)
+    payload: RefreshRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    _rate_limit: None = Depends(anonymous_rate_limit("refresh")),
 ) -> dict[str, Any]:
     session = db.scalar(
         select(AuthSession)
@@ -216,6 +226,7 @@ def refresh(
             "key_id": signer.key_id(),
             "value": signer.public_key_base64(),
         },
+        "public_keys": signer.verification_public_keys(),
     }
 
 

@@ -27,6 +27,7 @@ from app.services.imports import (
     read_table,
     validate_asset_rows,
 )
+from app.services.rate_limit import authenticated_rate_limit
 
 router = APIRouter(prefix="/api/imports", tags=["imports"])
 IMPORT_SUFFIXES = {".csv", ".xlsx", ".xlsm", ".docx", ".pdf", ".txt", ".json", ".xml"}
@@ -163,6 +164,7 @@ async def create_import(
     protocol_id: UUID | None = Form(default=None),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     authorize_any(context, "import.create")
     original_name = safe_filename(file.filename or "import.bin")

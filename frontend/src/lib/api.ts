@@ -60,7 +60,7 @@ export async function uploadAttachmentRequest(baseUrl: string, token: string, pr
   const form = new FormData();
   form.append('protocol_id', protocolId);
   form.append('result_id', resultId);
-  form.append('file', new Blob([bytes], { type: mediaType }), name);
+  form.append('file', new Blob([Uint8Array.from(bytes)], { type: mediaType }), name);
   return request(baseUrl, '/api/attachments', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'X-Request-ID': crypto.randomUUID() }, body: form });
 }
 

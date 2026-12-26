@@ -20,6 +20,7 @@ from app.models import Attachment, ProtocolResult, RawDataSet
 from app.routers.attachments import attachment_payload, file_sha256, safe_filename
 from app.routers.common import get_protocol
 from app.routers.imports import store_source
+from app.services.rate_limit import authenticated_rate_limit
 from app.services.raw_data import parse_raw_data
 
 router = APIRouter(prefix="/api/raw-data", tags=["raw-data"])
@@ -81,6 +82,7 @@ async def create_raw_data(
     unit_column: str = Form(default="unit", max_length=120),
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sensitive")),
 ) -> dict[str, Any]:
     protocol = get_protocol(db, protocol_id)
     authorize(context, "attachment.create", protocol.site_id, protocol.domain)

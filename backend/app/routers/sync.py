@@ -34,6 +34,7 @@ from app.schemas import (
 )
 from app.security import as_utc
 from app.services.execution import VersionConflict, create_deviation, create_result
+from app.services.rate_limit import authenticated_rate_limit
 from app.services.signing import get_signing_service
 from app.services.workflow import change_status
 
@@ -200,6 +201,7 @@ def synchronize(
     request: Request,
     db: Session = Depends(get_db),
     context: AuthContext = Depends(get_auth_context),
+    _rate_limit: None = Depends(authenticated_rate_limit("sync")),
 ) -> JSONResponse:
     if payload.device_id != context.session.device_id:
         raise HTTPException(status_code=403, detail="Device does not match authenticated session")

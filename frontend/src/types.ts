@@ -49,6 +49,7 @@ export interface LoginResponse {
   offline_grant: OfflineGrant;
   server_time: string;
   public_key: PublicKey;
+  public_keys?: PublicKey[];
 }
 
 export interface Site {
@@ -94,6 +95,9 @@ export interface Protocol {
   code: string;
   template_id: string;
   template_version: number;
+  workflow_id?: string | null;
+  workflow_snapshot?: Record<string, JsonValue> | null;
+  workflow_hash?: string | null;
   asset_id: string;
   site_id: string;
   domain: string;
@@ -138,6 +142,7 @@ export interface SignedPackage {
   payload: OfflinePackagePayload;
   signature: string;
   public_key: PublicKey;
+  public_keys?: PublicKey[];
 }
 
 export interface SyncEvent {
