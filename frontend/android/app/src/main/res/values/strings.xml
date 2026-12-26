@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">QServe</string>
+    <string name="title_activity_main">QServe</string>
+    <string name="package_name">org.pierrefabre.qserve</string>
+    <string name="custom_url_scheme">org.pierrefabre.qserve</string>
+</resources>

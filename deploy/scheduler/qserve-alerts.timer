@@ -1,0 +1,10 @@
+[Unit]
+Description=QServe alert evaluation schedule
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+Persistent=true
+Unit=qserve-alerts.service
+
+[Install]
+WantedBy=timers.target

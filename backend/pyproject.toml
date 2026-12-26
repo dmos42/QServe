@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qserve"
+version = "0.1.0"
+description = "GxP qualification and validation lifecycle management"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.34,<1",
+  "sqlalchemy>=2.0.36,<2.1",
+  "alembic>=1.14,<2",
+  "psycopg[binary]>=3.2,<4",
+  "pydantic>=2.10,<3",
+  "pydantic-settings>=2.7,<3",
+  "pwdlib[argon2]>=0.2.1,<1",
+  "cryptography>=44,<52",
+  "python-multipart>=0.0.20,<1",
+  "httpx>=0.28,<1",
+  "weasyprint>=63,<71",
+  "openpyxl>=3.1.5,<4",
+  "pypdf>=5,<8",
+  "python-docx>=1.1.2,<2",
+  "defusedxml>=0.7,<1",
+  "qrcode>=8,<9",
+  "pyotp>=2.9,<3",
+  "email-validator>=2.2,<3"
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3,<10",
+  "pytest-asyncio>=0.25,<2",
+  "ruff>=0.8,<1",
+  "mypy>=1.14,<2",
+  "pip-audit>=2.7,<3",
+  "locust>=2.32,<3",
+  "types-qrcode>=7.4,<8"
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["S101", "B008", "E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["weasyprint", "weasyprint.*"]
+ignore_missing_imports = true
+follow_untyped_imports = false
+disable_error_code = ["import-untyped"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/conftest.py" = ["E402", "S105"]
+"tests/test_postgresql.py" = ["S603"]
+"tests/test_migrations.py" = ["S603"]
+"app/services/backup.py" = ["S603"]

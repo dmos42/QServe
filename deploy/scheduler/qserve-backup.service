@@ -1,0 +1,13 @@
+[Unit]
+Description=QServe encrypted offline backup
+Conflicts=qserve-alerts.service
+
+[Service]
+Type=oneshot
+Environment=QSERVE_DEPLOY_DIR=/opt/qserve/deploy
+Environment=QSERVE_SCHEDULER_APPROVED=OFFLINE
+Environment=QSERVE_BACKUP_CONFIRM=OFFLINE
+ExecStart=/opt/qserve/deploy/scheduler/backup-offline.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
